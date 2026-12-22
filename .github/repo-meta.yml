@@ -1,0 +1,9 @@
+repo_name: tlou-one-s
+title: The Last of Us Part I on Xbox One S
+description: Xbox One S compatibility research with Tiramisu UWP
+topics: [xbox-one, uwp, tiramisu, directx12, game-compatibility]
+project_type: other
+visibility: public
+github_user: camilin7483
+default_branch: main
+confirmed: true
