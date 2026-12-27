@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### 26 December 2026 · builds .329 → .349
+
+- Native DXIL path: fixed the `umd12ddi.dll` backwards `DXBC` scanner crash with a one-byte scan-step patch (`.329`–`.334`); `.335` compiled native VS/PS/CS DXIL through `scdxil` and rendered the pendant for ~145 s at ~50–55 fps before a shader-specific device removal (`0x887a0020`) on compute shader `504_0` (`fdcbb54d`, one of two wave-op shaders in the sampled set; both work through the SM 5.1 catalog).
+- Isolated the 50× native slowdown to the SM 6.6 capability patch (`.336`–`.337`); split the patch into P1/P2 and showed only P2 raises the reported device shader model (`[device+0x224]`), while P1 alone leaves SM 5.1 and native SM 6 shaders are rejected (`.338`–`.342`).
+- Explained the `CreateRootSignature 0x80004005` on the VS blob as benign: the game then creates the real root signature from the paired PS blob carrying `RTS0`.
+- Fixed the multi-minute loader stalls: eight pixel-shader catalog outputs compiled with optimization disabled (`/Od`, 1.1–2.6 MB) serialized pipeline creation for 434–514 s each. Seven were recompiled with `/O1` (32–92 KB); the loader then advanced from `world-home-dict-1` (queue head 22) to `part-actor-t1x-flashlight` (head 96) in ~130 s with 929 graphics pipelines and a memory peak near 3.9 GiB (`.343`–`.347`). One 2.6 MB `/Od` output (`1eadba3e`) still resists `/O1`.
+- Automated the catalog cycle (`wave.py`: extract raw DXIL, `dxil-spirv` + `convert3`, HLSL preparation, D3DCompiler under Wine, signature validation, injection); the catalog grew from 1,332 to 1,386 pixel/vertex entries plus compute entries, with handling for 16+ sampler arrays, dead `t113`, `SV_Position` ordering, `[loop]`, and 64-bit shaders via SM 6.0 `.wide` + lowering.
+- Added the harvest path for the remaining untranslated SM 6.0 shaders: patching the game's fatal-assert traps (`tlou-i-l` RVAs `0x1ec2933`, `0x1ec29f4`, `int3`→`nop`) lets the game continue after failed pipeline creations; one 125 s run exposed 188 unique untranslated shaders with zero worker faults, and build .349 (`harvest=1`) writes their raw DXIL to `LocalState\miss\<ref>.dxil` without log caps.
+- Audited memory (992 MiB retained primary upload heap, inert lazy-residency path, counterproductive >4800 MiB trim), missing assets (17 `texturedict3` paks, `mus-cinematics.bnk`, `epic.psarc`, `mp-common.psarc`), guest audio silence, and the `sm51.cfg` patches (48 s of injected boot sleeps removable via `site` overrides).
+- Added the build .349 loading capture (`docs/shot-349.png`) and updated both READMEs (English and Spanish).
+- Scope unchanged: no game files, no extracted or translated shaders, no shader catalog, no console package and no playable port.
+
 ### 26 December 2026 · build .328
 
 - Documented progress from build .82 to .328: the SM 6.0 → SM 5.1 DXBC shader catalog reached 1,332 pixel/vertex entries plus compute entries; the .325 run halted on untranslated pixel shader `fa2e768e`; work pivoted to the native DXIL path.
