@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### 28 December 2026 · builds .350 → .381
+
+- Expanded the SM 5.1 catalog to 9,940 entries (2,637 + 7,300 + 3) and replaced three oversized old-pool compute outputs with optimized DXBC (`.350`–`.372`).
+- Traced the `0x887a0006` menu-world GPU hang to wave-emulated compute shader `3270aab2` (`790_0`); stubbing it cleared the hang (`.373`–`.375`). A per-shader native SM 6 toggle failed with `0x887a0005` (`.376`).
+- Fixed a missing `ISteamUserStats::RequestCurrentStats` vtable slot that caused an access violation; moved native PSO creation to a dedicated 4 MiB-stack worker per calling thread to fix a `SC_DLL.dll` stack overflow (`0xc00000fd`) (`.377`–`.378`).
+- Fixed `CreateGraphicsPipelineState` `0x80070057` ("File Integrity Problem") by clearing the input layout and replacing missing VS/PS stages in compatible stub pairs; reached LANGUAGE, GAME DATA, BRIGHTNESS and ADJUSTMENTS (`.378`–`.380`).
+- With `stub_missing=1` and `skip_cs_refs` covering `3270aab2` plus the 24 old-pool compute tags from the hang ring, `.381` passed the Sony/Naughty Dog/Iron Galaxy logos and PRESS ANY KEY to reach The Last of Us Part I main menu (THE LAST OF US / LEFT BEHIND / OPTIONS / EXTRAS / QUIT TO DESKTOP) with "Building Shaders: Main Story 26% | Left Behind 36%" in the corner.
+- Noted the live-stream H.264 encoder still rejected the D3D11 device manager even with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`; evidence captures were taken with Device Portal screenshots.
+- Added `docs/shot-381-language.png` and `docs/shot-381-menu.png`; updated both READMEs. Scope unchanged: no game files, extracted or translated shaders, shader catalog, console package or playable port.
+
 ### 26 December 2026 · builds .329 → .349
 
 - Native DXIL path: fixed the `umd12ddi.dll` backwards `DXBC` scanner crash with a one-byte scan-step patch (`.329`–`.334`); `.335` compiled native VS/PS/CS DXIL through `scdxil` and rendered the pendant for ~145 s at ~50–55 fps before a shader-specific device removal (`0x887a0020`) on compute shader `504_0` (`fdcbb54d`, one of two wave-op shaders in the sampled set; both work through the SM 5.1 catalog).

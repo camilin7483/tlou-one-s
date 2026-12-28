@@ -2,7 +2,7 @@
 
 Xbox One S compatibility research with Tiramisu UWP
 
-**Status on 26 December 2026 · Build .349 · Loading screen reached. Main menu and gameplay remain unverified.** The PC version runs through an experimental compatibility host in Xbox Developer Mode. The console renders the rotating Firefly pendant and the Riley Abel tag loading screens locally. The current catalog path advances the loader in seconds per stage after the long stall root cause was fixed; the native DXIL path runs but its compile path is slow, and a harvest build is collecting the remaining untranslated SM 6.0 shaders. This project is independent of the game and console publishers.
+**Status on 28 December 2026 · Build .381 · Main menu reached. Prologue, gameplay and audio remain unverified.** The PC version runs through an experimental compatibility host in Xbox Developer Mode. After the first-run setup screens (LANGUAGE, GAME DATA, BRIGHTNESS, ADJUSTMENTS), the console renders the boot logos and reaches The Last of Us Part I main menu when the suspected old-pool compute shaders are replaced by stubs and the catalog-only path is used. The shader catalog has 9,940 entries, and the main menu still reports background shader building at 26% / 36%. This project is independent of the game and console publishers.
 
 [Console evidence](#console-evidence) · [What remains](#what-remains) · [Sample data](docs/run-81.csv) · [Build .327 samples](docs/run-327.csv) · [Español](README.es.md)
 
@@ -21,6 +21,14 @@ Build .327 loading screen, 26 December 2026. Same scene, now drawn through the n
 ![Riley Abel tag loading screen from build .349 on Xbox One S](docs/shot-349.png)
 
 Build .349 loading screen, 26 December 2026. The loader now progresses past the first loading stage quickly; the screen shows the Riley Abel tag while the catalog path runs.
+
+![LANGUAGE setup screen from build .380 on Xbox One S](docs/shot-381-language.png)
+
+Build .380 first-run LANGUAGE screen, 28 December 2026. Remote keyboard input selected CONTINUE to reach GAME DATA, BRIGHTNESS and ADJUSTMENTS.
+
+![The Last of Us Part I main menu reached with build .381 on Xbox One S](docs/shot-381-menu.png)
+
+Build .381 main menu, 28 December 2026. The list shows THE LAST OF US, LEFT BEHIND, OPTIONS, EXTRAS and QUIT TO DESKTOP; the corner reports "Building Shaders: Main Story 26% | Left Behind 36%". The background is black in this capture because most computed lighting passes are stubbed.
 
 ## What changed
 
@@ -44,6 +52,12 @@ Build .349 loading screen, 26 December 2026. The loader now progresses past the 
 | .338–.347 | Catalog cycle automated (`wave.py`): extract raw DXIL from log hex, `dxil-spirv` + `convert3`, HLSL preparation, D3DCompiler under Wine, signature validation, injection into the catalog. Special cases: 16+ sampler arrays, dead `t113`, `SV_Position` first in the input struct, `[loop]`, and 64-bit shaders via SM 6.0 `.wide` + lowering. The catalog grew from 1,332 to 1,386 pixel/vertex entries plus compute entries. | Missing-shader waves now take one automated cycle. |
 | .343–.347 | Root cause of the multi-minute stalls found: eight pixel-shader catalog outputs had been compiled with optimization disabled (`/Od`, 1.1–2.6 MB). Each one serialized pipeline creation for 434–514 s and blocked the loader's queues. Seven were recompiled with `/O1` (32–92 KB). The loader then moved from `world-home-dict-1` (queue head 22) to `part-actor-t1x-flashlight` (head 96) in ~130 s with 929 graphics pipelines, and the memory peak fell to ~3.9 GiB. One 2.6 MB `/Od` output (`1eadba3e`) still resists `/O1`. | The stall was compiler throughput on oversized `/Od` blobs, not a loader deadlock. |
 | .347–.349 | Patching the game's fatal-assert trap (`tlou-i-l` RVAs `0x1ec2933` and `0x1ec29f4`, `int3`→`nop`) lets the game continue after a failed `CreateGraphicsPipelineState`. One 125 s run exposed 188 unique untranslated SM 6.0 shaders with zero worker faults. Build .349 adds `harvest=1`, which writes each untranslated raw DXIL blob to `LocalState\miss\<ref>.dxil` without log caps; its 420 s run collects the batch for the next translation wave. | The remaining shader set can be gathered in one run instead of one wave per halt. |
+| .350–.372 | The catalog grew to 9,940 entries (2,637 + 7,300 + 3) and three oversized old-pool compute outputs were replaced with optimized builds. The GPU hang on entering the menu world persisted. | More coverage and smaller blobs did not remove the hang by themselves. |
+| .373–.376 | Per-submission tracing (`submit_trace=1`) isolated the `0x887a0006` hang to wave-emulated compute shader `3270aab2` (`790_0`). Replacing that compute pipeline with a no-op stub eliminated the hang and let the loader proceed; a per-shader native SM 6 toggle for the same shader returned `0x887a0005` and was abandoned. | One compute shader, not the catalog size or memory, caused the first GPU hang. |
+| .377 | Fixed a missing `ISteamUserStats::RequestCurrentStats` entry at slot 0 of the host's Steam user-stats vtable (the shifted slots caused an access violation in `GetStatInt32`). The next failure was a `0xc00000fd` stack overflow in `SC_DLL.dll` while compiling a graphics PSO on a small guest worker stack. | Host shim bugs and guest stack size, not game logic, were the next blockers. |
+| .378–.379 | Native PSO creation was moved to a dedicated 4 MiB-stack worker per calling host thread, clearing the stack overflow and reaching the first-run LANGUAGE screen. A stubbed VS paired with a real PS failed with `0x80070057`, which the game reports as "File Integrity Problem" and exits; clearing the input layout alone was not enough because the VS→PS output signature still mismatched. | Stub stages must be signature-compatible in pairs. |
+| .380 | Forcing `stub_ps` whenever `stub_vs` was used fixed the linkage failure. The game completed LANGUAGE, GAME DATA, BRIGHTNESS and ADJUSTMENTS via remote keyboard input, then stopped at the Sony logo because a missing PS paired with a real VS still stalled pipeline creation. | First-run setup is passable by remote input; the remaining hang came from another mixed real/stub PSO pair. |
+| .381 | When either graphics stage lacks a translated shader, both VS and PS are replaced by compatible stubs and the input layout is cleared; the runtime `skip_cs_refs` list also stubs `3270aab2` and the 24 old-pool compute shaders that appear in the menu-world hang ring. The console then passed the Sony Interactive Entertainment, Naughty Dog and Iron Galaxy logos, the PRESS ANY KEY prompt and reached The Last of Us Part I main menu (THE LAST OF US / LEFT BEHIND / OPTIONS / EXTRAS / QUIT TO DESKTOP). The main menu reports "Building Shaders: Main Story 26% | Left Behind 36%" in the corner. | The main menu is reachable on the console; visual effects are incomplete because many untranslated shaders and 25 compute shaders are stubbed. |
 
 <details>
 <summary>Host configuration and runtime patches</summary>
@@ -52,9 +66,13 @@ The Tiramisu UWP host (`Cam.TiramisuSaveTest`) continued through builds .82 → 
 
 The native path adds a small header (`ones_dxil_native.h`) that patches `D3D12Core.dll` capability patterns (P1/P2 → SM 6.6), brings up `scdxil.dll` by `LoadLibrary` or self-map, and patches the `SC_DLL` import table for `LoadLibraryW` / `GetProcAddress`. This repository does not include that code or the shader catalog.
 
+
+The .381 test configuration uses `dxil_native=0`, `harvest=1`, `stub_missing=1`, `parallel_pso=1`, `submit_trace=1`, `psocache=0`, `skip_cs_refs=<3270aab2 plus the 24 old-pool compute tags>`, and the three assert/site patches. Host changes outside this repository include a dedicated 4 MiB-stack thread per calling thread for native PSO creation, signature-compatible pairing of missing graphics stages, and the Steam user-stats vtable slot fix. Pipeline cache persistence (`psocache=1`) is broken on this console (`GetCachedBlob` then device removal) and stays off. The host also exposes an HTTP live-stream endpoint, but its H.264 encoder refused the D3D11 device manager even with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`; the documented captures were taken with Device Portal screenshots.
 </details>
 
 ## Console evidence
+
+**Build .381 (28 December 2026).** After a real console reboot, build .381 reached the first-run LANGUAGE screen about 3.5 minutes after host start, then completed GAME DATA, BRIGHTNESS and ADJUSTMENTS through the host's HTTP remote-control keyboard interface (virtual keys 32 and 13). With `stub_missing=1` and `skip_cs_refs` covering `3270aab2` plus the 24 old-pool compute shaders from the hang ring, it passed the Sony Interactive Entertainment, Naughty Dog and Iron Galaxy logos, the PRESS ANY KEY prompt and reached The Last of Us Part I main menu without a device removal. The menu listed THE LAST OF US, LEFT BEHIND, OPTIONS, EXTRAS and QUIT TO DESKTOP, with "Building Shaders: Main Story 26% | Left Behind 36%" in the corner. Audio remained digital silence and the menu background was black because the compute and lighting passes were stubbed. Captures: [docs/shot-381-language.png](docs/shot-381-language.png) and [docs/shot-381-menu.png](docs/shot-381-menu.png).
 
 **Build .343 / .344 (26 December 2026).** After the `/O1` rebuild of seven oversized pixel shaders, a run reached 764 compute and 929 graphics pipelines in about 130 s; the loader diagnostic moved from `world-home-dict-1` (queue head 22) to `part-actor-t1x-flashlight` (head 96), with app memory peaking around 3.9 GiB instead of 4.5 GiB. The run then halted at `CreateGraphicsPipelineState` (`0x80004005`) on the next untranslated SM 6.0 shader wave.
 
@@ -90,7 +108,7 @@ python3 tools/plot.py
 3. **Rebuild `1eadba3e`.** One 2.6 MB `/Od` pixel shader still resists the fxc optimizer; try other optimization strategies or alternative compilation paths.
 4. **Fix memory pressure.** Release the retained 992 MiB primary upload heap, activate the lazy-residency path, remove or raise the >4800 MiB trim, and shrink the embedded catalog in `.rdata`; the harvest run peaked near 4.8 GiB of the 5,120 MiB limit.
 5. **Restore missing assets and audio.** Acquire a complete 1.1.4 install for the 17 `texturedict3` paks, `lut0/default-color-gray.dds`, `soundbank4/mus-cinematics.bnk`, `epic.psarc` and `mp-common.psarc`; check the mixer thread rate and FIFO drops, and verify speaker output at the console.
-6. **Reach the main menu visually.** Capture a readable menu and a selection made with a physical Xbox controller. Confirm that the menu can be reopened after a cold launch.
+6. **Restore real compute output and menu visuals.** Replace the 24 stubbed old-pool compute shaders (and `3270aab2`) with correct SM 5.1 translations, and translate the remaining untranslated SM 6 shaders; currently the main menu renders over a black background without effects. Verify a cold boot reaches the menu with the real shaders and confirm selection with a physical Xbox controller.
 7. **Test the prologue.** Load a playable scene, move the character, save and reload. Measure frame times, shader output and memory in that scene before quoting gameplay FPS.
 
 ## Scope
