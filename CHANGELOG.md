@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### 29 December 2026 · builds .382 → .388
+
+- `.382`–`.385`: revised PSO watchdog/timeout handling and added `defer_place` heap placement (virtualize a deferred pool's first small placement instead of materializing the whole heap). Restored the 24 old-pool compute shaders to valid SM 5.1 DXBC (`3270aab2` remains blocked by nested loops and wave ops) and translated/injected 38 menu pixel shaders using Wine's builtin `d3dcompiler_47` (vkd3d-shader) with SM 5.1 resource-array expansion.
+- Catalog grew from 9,946 to 11,904 entries, including 1,951 bulk-validated DXBC outputs and a 309-entry validated ready batch.
+- Confirmed audio output working on the console (supersedes the earlier digital-silence observation). Corrected the missing-asset conclusion: all 35 texture dictionaries and 58,202 textures parse; the apparent failures came from a PSARC manifest parser bug that dropped the last name of each manifest (`epic.psarc`, `mp-common.psarc` and numbered dictionary slots never existed).
+- `.386`–`.387`: native DXIL tuning with `dxil_native=2`, P1/P2 `D3D12Core.dll` capability patch (device SM 6.6), early `scdxil.dll` bring-up, `SC_DLL` import patch and UMD one-byte scan-step patch. Added native blacklist (wave ops `fdcbb54d`/`cddfc901`, poison cases, crash tag `3963995e`), `native_parallel`, 16 MiB PSO worker stacks, SEH containment and abort-to-catalog policy. `psocache=1` still device-removes on `GetCachedBlob` for native SM 6 PSOs and stays off.
+- `.388`: hybrid native run rendered the pendant loading screen with its real texture at about 52 fps; 256 `native pick`, 64 `native gfx pso ok` (sum ≈630 s, median 1.47 s, max 55.1 s), 185 `native -> catalog` fallbacks (169 wave, 13 SM > 6.5, 2 poison, 1 crash). Worker SEH on `vs=f20df5fc`/`ps=0e6cc934` was contained and switched the rest of the boot to the catalog (`native compile abort -> rest of boot uses catalog`), but eight in-flight native creates timed out twice, reaching `abandoned=16`; the `abandoned>=16` guard then rejected every later create — including SM 5.1 catalog/stub PSOs — with `0x887a0004` in 0 ms (1,465 failed `gfx begin/done` pairs, 1,658 absorbed HALTs). At about 2,069 s the guest bound a null PSO and `D3D12Core.dll+0x238f54` crashed reading `0xCC` (`faults=9`, 107,442 presents). Fixes are queued for `.389`: catalog-first default, `native_parallel=2`, hard blacklist of the SEH pair, immediate abort return, fixed abandoned check, soft handling of cascade-written blacklist entries.
+- Added `docs/shot-385-menu.png` and `docs/shot-388-pendant.png`.
+- Added `compat-layer/` curated own-source snapshot and READMEs, bilingual `docs/architecture.md`/`docs/architecture.es.md`, and bilingual `CREDITS.md`/`CREDITS.es.md`.
+- Removed the RAM memory chart from both READMEs, deleted `docs/loading.svg` and its generator `tools/plot.py`; the raw `.81` CSV samples remain.
+- Scope unchanged: no game files, no extracted or translated shaders, no shader catalog, no console package and no playable port.
+
 ### 28 December 2026 · builds .350 → .381
 
 - Expanded the SM 5.1 catalog to 9,940 entries (2,637 + 7,300 + 3) and replaced three oversized old-pool compute outputs with optimized DXBC (`.350`–`.372`).

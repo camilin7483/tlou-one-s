@@ -16,3 +16,10 @@ config.local.*
 *.zip
 *.jsonl
 __pycache__/
+
+# Never commit derived game data or the shader catalog
+catalog.bin
+cohort.inc
+*.bin
+*.pak
+*.psarc
