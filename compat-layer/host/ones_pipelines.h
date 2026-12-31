@@ -45,6 +45,16 @@ inline void dxil_dump_module_once(const wchar_t* name, const char* outName) {
   trt_core_log(m);
 }
 #endif
+// skip_cs_refs/skip_gfx_refs are concatenated exact-width hex tags: 8 chars
+// per compute ref, 16 chars (VS tag + PS tag) per graphics pair.
+inline bool skip_cs_ref_hit(uint32_t tag) {
+  if (skip_cs_refs.empty()) return false;
+  char b[9];
+  std::snprintf(b, sizeof(b), "%08x", (unsigned)tag);
+  for (size_t i = 0; i + 8 <= skip_cs_refs.size(); i += 8)
+    if (skip_cs_refs.compare(i, 8, b) == 0) return true;
+  return false;
+}
 struct OneSPipelines {
   static HRESULT code(D3D12_SHADER_BYTECODE& input,unsigned stage,bool& changed,bool catalog_only=false) {
     const int nmode=dxil_native_effective();
@@ -58,9 +68,71 @@ struct OneSPipelines {
     if(!input.BytecodeLength)return S_OK;
     const auto sm=shader_model(input.pShaderBytecode,input.BytecodeLength);
     if(!sm || shader_stage(input.pShaderBytecode,input.BytecodeLength)!=stage)return E_INVALIDARG;
+    if(stage==5 && input.pShaderBytecode && input.BytecodeLength>=8){
+      uint32_t sk=0; std::memcpy(&sk,static_cast<const unsigned char*>(input.pShaderBytecode)+4,4);
+      if(skip_cs_ref_hit(sk)){
+        // Fix: applies to both CreateComputePipelineState and stream CS PSOs.
+        input.pShaderBytecode=stub_cs; input.BytecodeLength=sizeof(stub_cs); changed=true;
+        static std::atomic<unsigned> sl{};
+        if(sl.fetch_add(1)<16){char m[128]; std::snprintf(m,sizeof(m),"one-local: skip_cs ref=%08x -> stub",(unsigned)sk); trt_core_log(m);}
+        return S_OK;
+      }
+    }
     if(sm<=0x51)return S_OK;  // already SM5.1/DXBC: legacy path on the same device
     const unsigned char* const hdr=static_cast<const unsigned char*>(input.pShaderBytecode);
     uint32_t ntag=0; if(hdr && input.BytecodeLength>=8) memcpy(&ntag,hdr+4,4);
+    if(nmode>=2){
+      static std::atomic<unsigned> mode_logged{};
+      if(mode_logged.fetch_add(1)==0){
+        char mm[208];
+        snprintf(mm,sizeof(mm),
+                 "one-local: native-first mode=2 cap_ok=%d sm66=%d max_sm=%02x wave_bl=%d fallback=%d stub_missing=%d parallel=%d",
+                 dxil_cap_ok?1:0,dxil_device_sm66.load()?1:0,native_max_sm,
+                 native_wave_blacklist?1:0,native_fallback?1:0,stub_missing?1:0,native_parallel);
+        trt_core_log(mm);
+      }
+      // 0a03a696/ea3d7dad fault newbe even through the SM5.1 catalog on an
+      // SM6.6 device (.389b repeated SEH every create). With stubs on, skip
+      // both paths instead of paying a fault per PSO.
+      if(stub_missing && (stage==0||stage==1||stage==5) && native_tag_force_stub(ntag)){
+        const unsigned char* sb=nullptr; size_t sl=0;
+        if(stage==1){sb=stub_vs;sl=sizeof(stub_vs);}
+        else if(stage==0){sb=stub_ps;sl=sizeof(stub_ps);}
+        else {sb=stub_cs;sl=sizeof(stub_cs);}
+        if(sb){
+          static std::atomic<unsigned> fl{};
+          if(fl.fetch_add(1)<16){
+            char m[160];
+            snprintf(m,sizeof(m),"one-local: native poison stub stage=%u ref=%08x",stage,unsigned(ntag));
+            trt_core_log(m);
+          }
+          input.pShaderBytecode=sb; input.BytecodeLength=sl;
+          changed=true;
+          return S_OK;
+        }
+      }
+    }
+    // Dynamic/catalog-failure fallback: a tag that failed legacy compile or
+    // SEH/timeout earlier is replaced by the safe stub on every later request.
+    if(!catalog_only && stub_missing && (stage==0||stage==1||stage==5) && stub_tag_blocked(ntag)){
+      const unsigned char* sb=nullptr; size_t sl=0;
+      if(stage==1){sb=stub_vs;sl=sizeof(stub_vs);}
+      else if(stage==0){sb=stub_ps;sl=sizeof(stub_ps);}
+      else if(stage==5){sb=stub_cs;sl=sizeof(stub_cs);}
+      if(sb){
+        if(input.pShaderBytecode!=sb){
+          input.pShaderBytecode=sb; input.BytecodeLength=sl;
+          static std::atomic<unsigned> sn{};
+          if(sn.fetch_add(1)<64){
+            char m[160];
+            snprintf(m,sizeof(m),"one-local: stub_blacklist stage=%u ref=%08x -> stub",stage,(unsigned)ntag);
+            trt_core_log(m);
+          }
+        }
+        changed=true;
+        return S_OK;
+      }
+    }
     const char* block_why=nullptr;
     NativeBlock blk=NativeBlock::Allow;
     const bool native_allowed=!catalog_only && nmode>=1;
@@ -108,10 +180,11 @@ struct OneSPipelines {
     if((stage==0 || stage==1) && pixelsTable.lookup(input,stage,changed)){ if(!reject_giant())return S_OK; }
 #endif
     // Hybrid catalog-first (dxil_native=1): the catalog was tried first, so a
-    // miss goes native when the tag is not hard-blocked. Mode 2 soft entries
-    // (old persisted entries) also get a native retry on a catalog miss.
-    const bool hybrid_native=(nmode==1 && blk!=NativeBlock::Hard) ||
-                             (nmode==2 && blk==NativeBlock::Soft);
+    // miss goes native only for an unblocked tag. Soft/runtime failures stay
+    // on catalog/stub and are never retried native (mode 2 already returned
+    // above for Allow; blocked tags fall through to catalog/stub only).
+    const bool hybrid_native=nmode==1 && trt_one_s::dxil_native_device_ready() &&
+                             blk==NativeBlock::Allow;
     if(native_allowed && hybrid_native){
       native_log_pick(stage,ntag,sm,input.BytecodeLength);
       return S_OK;  // leave DXIL for the SM6.6 device/newbe
@@ -157,18 +230,8 @@ struct OneSPipelines {
         }
       }
 #endif
-      static std::atomic<unsigned> raw_reports{};
-      if(!harvest_missing && raw_reports.fetch_add(1)<32){
-        const unsigned char* raw=static_cast<const unsigned char*>(input.pShaderBytecode);
-        for(size_t off=0;off<static_cast<size_t>(input.BytecodeLength);off+=32){
-          char line[128];
-          int n=snprintf(line,sizeof(line),"one-local: shader-hex ref=%08x off=%zu data=",unsigned(tag),off);
-          for(size_t i=0;i<32 && off+i<static_cast<size_t>(input.BytecodeLength);++i)
-            n+=snprintf(line+n,sizeof(line)-n,"%02x",raw[off+i]);
-          trt_core_log(line);
-        }
-      }
     }
+
 #endif
     if(stub_missing){
       const unsigned char* sb=nullptr; size_t sl=0;
@@ -184,27 +247,34 @@ struct OneSPipelines {
     }
     return DXGI_ERROR_UNSUPPORTED;
   }
-  static bool gfx_ref_selected(const D3D12_SHADER_BYTECODE& vs,const D3D12_SHADER_BYTECODE& ps){
-    if(skip_gfx_refs.empty() || !vs.pShaderBytecode || vs.BytecodeLength<8 || !ps.pShaderBytecode || ps.BytecodeLength<8) return false;
-    uint32_t vt=0,pt=0;
-    std::memcpy(&vt,static_cast<const unsigned char*>(vs.pShaderBytecode)+4,4);
-    std::memcpy(&pt,static_cast<const unsigned char*>(ps.pShaderBytecode)+4,4);
+  static bool gfx_pair_skip_hit(uint32_t vt,uint32_t pt){
+    if(skip_gfx_refs.empty()) return false;
     char key[17]; std::snprintf(key,sizeof(key),"%08x%08x",unsigned(vt),unsigned(pt));
     for(size_t i=0;i+16<=skip_gfx_refs.size();i+=16)
       if(skip_gfx_refs.compare(i,16,key)==0) return true;
     return false;
   }
+  static void log_gfx_skip(uint32_t vt,uint32_t pt){
+    static std::atomic<unsigned> sn{};
+    if(sn.fetch_add(1)<64){
+      char m[176]; std::snprintf(m,sizeof(m),"one-local: skip_gfx -> stub vs=%08x ps=%08x",unsigned(vt),unsigned(pt));
+      trt_core_log(m);
+    }
+  }
+  static bool gfx_ref_selected(const D3D12_SHADER_BYTECODE& vs,const D3D12_SHADER_BYTECODE& ps){
+    if(skip_gfx_refs.empty() || !vs.pShaderBytecode || vs.BytecodeLength<8 || !ps.pShaderBytecode || ps.BytecodeLength<8) return false;
+    uint32_t vt=0,pt=0;
+    std::memcpy(&vt,static_cast<const unsigned char*>(vs.pShaderBytecode)+4,4);
+    std::memcpy(&pt,static_cast<const unsigned char*>(ps.pShaderBytecode)+4,4);
+    return gfx_pair_skip_hit(vt,pt);
+  }
   static HRESULT convert(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& in,
                          D3D12_GRAPHICS_PIPELINE_STATE_DESC& out,bool& changed,bool catalog_only=false) {
     if(gfx_ref_selected(in.VS,in.PS)){
-      static std::atomic<unsigned> sn{};
-      if(sn.fetch_add(1)<64){
-        uint32_t vt=0,pt=0;
-        if(in.VS.pShaderBytecode && in.VS.BytecodeLength>=8) std::memcpy(&vt,static_cast<const unsigned char*>(in.VS.pShaderBytecode)+4,4);
-        if(in.PS.pShaderBytecode && in.PS.BytecodeLength>=8) std::memcpy(&pt,static_cast<const unsigned char*>(in.PS.pShaderBytecode)+4,4);
-        char m[176]; std::snprintf(m,sizeof(m),"one-local: skip_gfx -> stub vs=%08x ps=%08x",unsigned(vt),unsigned(pt));
-        trt_core_log(m);
-      }
+      uint32_t vt=0,pt=0;
+      if(in.VS.pShaderBytecode && in.VS.BytecodeLength>=8) std::memcpy(&vt,static_cast<const unsigned char*>(in.VS.pShaderBytecode)+4,4);
+      if(in.PS.pShaderBytecode && in.PS.BytecodeLength>=8) std::memcpy(&pt,static_cast<const unsigned char*>(in.PS.pShaderBytecode)+4,4);
+      log_gfx_skip(vt,pt);
       D3D12_GRAPHICS_PIPELINE_STATE_DESC st=in;
       st.VS.pShaderBytecode=stub_vs;st.VS.BytecodeLength=sizeof(stub_vs);
       st.PS.pShaderBytecode=stub_ps;st.PS.BytecodeLength=sizeof(stub_ps);
@@ -215,6 +285,20 @@ struct OneSPipelines {
       out=st;changed=true;return S_OK;
     }
     return convert_orig(in,out,changed,catalog_only);
+  }
+  // Mezclar SM5.1 (catálogo/stub) con DXIL nativo en un mismo PSO revienta en
+  // el device SM6.6: newbe devuelve E_INVALIDARG (80070057) tras 7 ms..36 s y
+  // el fallo blacklisteaba al partner inocente. .540: nunca crear mixtos.
+  static bool mixed_models(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
+    bool low=false,high=false;
+    auto one=[&](const D3D12_SHADER_BYTECODE& s){
+      if(!s.pShaderBytecode || s.BytecodeLength<8)return;
+      const unsigned m=shader_model(s.pShaderBytecode,s.BytecodeLength);
+      if(!m)return;
+      if(m>0x51)high=true; else low=true;
+    };
+    one(d.VS);one(d.PS);one(d.GS);one(d.HS);one(d.DS);
+    return low && high;
   }
   static HRESULT convert_orig(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& in,
                          D3D12_GRAPHICS_PIPELINE_STATE_DESC& out,bool& changed,bool catalog_only=false) {
@@ -228,7 +312,34 @@ struct OneSPipelines {
       if(FAILED(hr) && SUCCEEDED(r))r=hr;
     };
     check(tmp.VS,1);check(tmp.PS,0);check(tmp.GS,2);check(tmp.HS,3);check(tmp.DS,4);
-    if(FAILED(r))return r;
+    if(FAILED(r)){
+      // GS/HS/DS have no catalog and no per-stage stub: a blocked middle stage
+      // used to fail the whole PSO and HALT the guest (0x887a0004). With
+      // stub_missing, degrade to the VS/PS stub pair and drop those stages,
+      // exactly like the stub branch below. catalog_only keeps the hard fail
+      // so d3d12_trace's own gfx_try_stub still runs for fallbacks.
+      if(stub_missing && !catalog_only){
+        static std::atomic<unsigned> mid_log{};
+        if(mid_log.fetch_add(1)<32){
+          uint32_t vt=0,pt=0;
+          if(in.VS.pShaderBytecode && in.VS.BytecodeLength>=8)std::memcpy(&vt,static_cast<const unsigned char*>(in.VS.pShaderBytecode)+4,4);
+          if(in.PS.pShaderBytecode && in.PS.BytecodeLength>=8)std::memcpy(&pt,static_cast<const unsigned char*>(in.PS.pShaderBytecode)+4,4);
+          char mm[176];
+          snprintf(mm,sizeof(mm),"one-local: middle-stage blocked -> stub pso vs=%08x ps=%08x",unsigned(vt),unsigned(pt));
+          trt_core_log(mm);
+        }
+        out=in;
+        out.VS.pShaderBytecode=stub_vs;out.VS.BytecodeLength=sizeof(stub_vs);
+        out.PS.pShaderBytecode=stub_ps;out.PS.BytecodeLength=sizeof(stub_ps);
+        out.GS={};out.HS={};out.DS={};
+        out.StreamOutput={};out.StreamOutput.RasterizedStream=D3D12_SO_NO_RASTERIZED_STREAM;
+        out.InputLayout.pInputElementDescs=nullptr;out.InputLayout.NumElements=0;
+        out.CachedPSO={};
+        changed=true;
+        return S_OK;
+      }
+      return r;
+    }
     if(tmp.VS.pShaderBytecode==stub_vs || tmp.PS.pShaderBytecode==stub_ps){
       // Stub VS only writes SV_Position (no inputs); stub PS only writes
       // SV_Target. Leftover geometry/tessellation stages or stream-output
@@ -241,6 +352,8 @@ struct OneSPipelines {
       tmp.InputLayout.pInputElementDescs=nullptr;tmp.InputLayout.NumElements=0;
       hit=true;
     }
+    if(!catalog_only && mixed_models(tmp))
+      return convert_orig(in,out,changed,true);
     if(hit)tmp.CachedPSO={};
     out=tmp;changed=hit;
     return S_OK;
@@ -428,12 +541,60 @@ struct OneSStream {
     uint32_t seen=0;
     unsigned char* cache=nullptr;
     bool hit=false;
-    for(size_t i=0;i<total;){
+    size_t total2=total;
+    // Fix: stream PSOs (CreatePipelineState) bypassed skip_gfx_refs. Rewrite a
+    // matching VS/PS pair to the stub pair and drop stages the stubs cannot carry.
+    if(!skip_gfx_refs.empty() && !catalog_only){
+      D3D12_SHADER_BYTECODE vs{},ps{};
+      for(size_t i=0;i<total;){
+        unsigned type=0; std::memcpy(&type,data+i,sizeof(type));
+        const auto n=size(type);
+        if(!n || type>=32 || n>total-i)break;
+        if(type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS || type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS){
+          D3D12_SHADER_BYTECODE c{};
+          std::memcpy(&c,data+i+offsetof(OneSSubobject<D3D12_SHADER_BYTECODE>,value),sizeof(c));
+          if(type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)vs=c; else ps=c;
+        }
+        i+=n;
+      }
+      if(OneSPipelines::gfx_ref_selected(vs,ps)){
+        uint32_t vt=0,pt=0;
+        if(vs.pShaderBytecode && vs.BytecodeLength>=8)std::memcpy(&vt,static_cast<const unsigned char*>(vs.pShaderBytecode)+4,4);
+        if(ps.pShaderBytecode && ps.BytecodeLength>=8)std::memcpy(&pt,static_cast<const unsigned char*>(ps.pShaderBytecode)+4,4);
+        OneSPipelines::log_gfx_skip(vt,pt);
+        size_t w=0;
+        for(size_t i=0;i<total;){
+          unsigned type=0; std::memcpy(&type,data+i,sizeof(type));
+          const auto n=size(type);
+          const bool drop=(type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS ||
+                           type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS ||
+                           type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS ||
+                           type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT ||
+                           type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT ||
+                           type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO);
+          if(!drop){
+            if(w!=i)std::memmove(data+w,data+i,n);
+            if(type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS || type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS){
+              D3D12_SHADER_BYTECODE c{};
+              c.pShaderBytecode=(type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)?stub_vs:stub_ps;
+              c.BytecodeLength=(type==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)?sizeof(stub_vs):sizeof(stub_ps);
+              std::memcpy(data+w+offsetof(OneSSubobject<D3D12_SHADER_BYTECODE>,value),&c,sizeof(c));
+            }
+            w+=n;
+          }
+          i+=n;
+        }
+        if(w<total)std::memset(data+w,0,total-w);
+        total2=w;
+        hit=true;
+      }
+    }
+    for(size_t i=0;i<total2;){
       unsigned type=0;
       std::memcpy(&type,data+i,sizeof(type));
       const auto n=size(type);
       if(!n || type>=32)return DXGI_ERROR_UNSUPPORTED;
-      if(n>total-i || (seen&(1u<<type)))return E_INVALIDARG;
+      if(n>total2-i || (seen&(1u<<type)))return E_INVALIDARG;
       seen|=1u<<type;
       if(type>=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS && type<=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS){
         constexpr unsigned stages[]={1,0,4,3,2,5};
@@ -451,10 +612,28 @@ struct OneSStream {
         cache=data+i+offsetof(OneSSubobject<D3D12_CACHED_PIPELINE_STATE>,value);
       i+=n;
     }
+    if(!catalog_only){
+      bool low=false,high=false;
+      for(size_t i=0;i<total2;){
+        unsigned type=0; std::memcpy(&type,data+i,sizeof(type));
+        const auto n=size(type);
+        if(!n || type>=32 || n>total2-i)break;
+        if(type>=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS && type<=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS){
+          D3D12_SHADER_BYTECODE c{};
+          std::memcpy(&c,data+i+offsetof(OneSSubobject<D3D12_SHADER_BYTECODE>,value),sizeof(c));
+          if(c.pShaderBytecode && c.BytecodeLength>=8){
+            const unsigned m=shader_model(c.pShaderBytecode,c.BytecodeLength);
+            if(m>0x51)high=true; else if(m)low=true;
+          }
+        }
+        i+=n;
+      }
+      if(low && high) return translate(input,changed,detachCache,true);
+    }
     supplied={};
     if(cache)std::memcpy(&supplied,cache,sizeof(supplied));
     if(cache && (hit || detachCache))std::memset(cache,0,sizeof(D3D12_CACHED_PIPELINE_STATE));
-    desc={total,data};changed=hit;
+    desc={total2,data};changed=hit;
     return S_OK;
   }
   // Put the bridge's cached driver blob into the CACHED_PSO subobject, adding

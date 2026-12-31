@@ -1,4 +1,4 @@
-# Compatibility-layer architecture (through build .541)
+# Compatibility-layer architecture (through build .555)
 
 This document describes the own compatibility layer that lets the Windows PC build of The Last of Us Part I run under the Tiramisu UWP host on an Xbox One S in Developer Mode. It matches the curated reference snapshot in [`compat-layer/`](../compat-layer/README.md). The snapshot is not a standalone buildable tree: it omits the rest of the host, vendored third-party code, binaries, configuration, logs, the shader catalog and every game file.
 
@@ -16,12 +16,14 @@ host/src/host/ones_*  ── D3D12 compatibility layer (this repository's compat
     ├── ones_pipelines.h      PSO creation, VS/PS pairing, stubs, native-vs-catalog routing
     ├── ones_heap.h           heap/upload accounting, low-priority placement, defer_place
     ├── ones_memmap.h         VirtualQuery buckets and top regions for the memory report
+    ├── ones_drop.h           orphan-record drop behind POST /api/one-s-drop-menu
     ├── ones_stub.h           SM 5.1 no-op VS/PS/CS stubs with compatible signatures
     ├── ones_catalog.*        memory-mapped shader catalog lookup (not distributed)
     ├── ones_dxil*.h          DXIL container parsing and native backend bring-up
-    ├── ones_scache.h         driver compile-cache shim (scache.dll, 512 MiB store on D:)
-    ├── d3d12_trace.h         PSO workers, watchdog, SEH containment, thread dumps, diagnostics
+    ├── ones_scache.h         driver compile-cache shim (scache.dll, 1 GiB store on D:)
+    ├── d3d12_trace.h         PSO workers, 45 s idle reap, watchdog, SEH containment, thread dumps, diagnostics
     └── ones_compute.h, ones_staging.h, ones_psocache.h, ones_transfer.h, probes
+        trt/ones_gpu.h        guest GPU budget accessors (ram2 / ring128 patch surface)
     │
     ├── D3D12Core.dll  ── SM 5.1 default patched to SM 6.6 (P1/P2)
     │      └── scdxil.dll / newbe  ── native DXIL back end (SM ≤ 6.5)
@@ -42,17 +44,19 @@ host/src/host/ones_*  ── D3D12 compatibility layer (this repository's compat
   2. **Native DXIL** — the original SM 6 DXIL compiled by the console driver's `scdxil`/`newbe` back end when the device advertises SM 6.6.
   3. **Stub** — a signature-compatible no-op shader used when a shader is missing or skipped. Graphics stages are paired: if either VS or PS lacks a shader, both are replaced by compatible stubs and the input layout is cleared, because a lone stub paired with a real stage fails linkage with `0x80070057`. `mixed_models()` (.540–.541) re-does mixed catalog+DXIL pairs entirely catalog-only.
   - A 64-entry exact in-memory `OneSPsoDedupe` (.392) absorbs repeated creates (~75k hits during the .400 "Building Shaders" run).
+  - **Lazy native PSOs (`.542`–`.543`).** A graphics/compute PSO create returns a placeholder SM 5.1 stub PSO immediately; the real native PSO is compiled on first bind (`SetPipelineState`/`Reset`/`ClearState`/`CreateCommandList`). "Building Shaders" (~100,000 PSOs, ~19 h serialized native) now finishes in ~6.5 min. ~16 PSOs whose blob was already freed stay on the stub (`lazy bind skip (blob gone)`), visible as horizontal banding. `.543` replaces the ~830 B pending record with a compact `LazyPso` (~64 B: interned render state, shared InputLayout pool): 1,607 records, ~1 MB. Knobs `lazy_pso=1`, `lazy_pso_mb=256`.
   - `List::ResourceBarrier` (.399) filters ALIASING barriers naming committed resources (`RB-ALIAS-DROP`, cap 8): placed resources keep the barrier, but `defer_place=1` backs placed resources with committed ones (`virtual_committed()`), and the D3D12Core aliasing validator rejects ALIASING barriers over committed resources with `0x80070057`, which surfaced as `LIST-CLOSE FAIL` and device removal `887a0020` at the first frame.
 - **Stubs (`ones_stub.h`)** — SM 5.1 stubs with paired VS/PS output signatures and a fixed compute stub tag.
-- **Heap and memory (`ones_heap.h`)** — tracks committed, deferred and upload heaps against the 5,120 MiB UWP limit. The .382–.385 cycle added `defer_place` (modes 0/1/2): when a deferred pool receives its first small placement, the layer creates a committed resource of the exact resource size and virtualizes the rest of the pool instead of materializing the whole heap. Earlier findings: a 992 MiB primary upload heap stayed retained, the lazy-residency path was inert and the >4800 MiB trim was counterproductive; guest OOM surfaces as device removal `0x887a0020`.
+- **Heap and memory (`ones_heap.h`)** — tracks committed, deferred and upload heaps against the 5,120 MiB UWP limit. The .382–.385 cycle added `defer_place` (modes 0/1/2): when a deferred pool receives its first small placement, the layer creates a committed resource of the exact resource size and virtualizes the rest of the pool instead of materializing the whole heap. Earlier findings: a 992 MiB primary upload heap stayed retained, the lazy-residency path was inert and the >4800 MiB trim was counterproductive; guest OOM surfaces as device removal `0x887a0020`. `.544`–`.551` add the guest GPU budget `patch` lines (`ram2`: upload ring 990→256, texture staging 256→64, readback 64→16 MiB; `ring128`: upload ring 256→128), cutting the `gpu` ledger 1,720 → 746 → 618 MiB and −1,044 MiB `commit_private` at the menu; the patched values live in the release `sm51.cfg` and their guest accessors in `trt/ones_gpu.h`. Discarded after testing: staging 64→32/48 and deformer 162→48 (boot hang/assert), `ring64`, `readback8`, `defer_place=2`, `TEXTURE` 800/3068/1200, `PSO_CACHE` 384→64, `deferred_vmem_threshold_mb=1`, `file_arena` (`err=1455`).
 - **Catalog (`ones_catalog.cpp`, `ones_index.h`)** — memory-maps `catalog.bin` (header `TMCAT001`, version 1), which stores tag→DXBC pairs. The catalog is **not** distributed in this repository. At .388 it holds 11,904 pairs / 11,145 unique tags (about 405 MB): the 24 restored old-pool compute shaders, 38 menu pixel shaders, 1,951 bulk-validated DXBC outputs and a 309-entry validated ready batch. `3270aab2` remains blocked (nested loops plus wave ops), and three unbounded-resource-array compute shaders (`83bc6505`, `c6e19bb5`, `c0d241fa`) plus geometry shader `37ff0df8` are unsupported.
-- **Driver compile cache (`ones_scache.h`)** — shims the token/SID imports for `scache.dll` (the 9 `ShaderCache_*` exports used by `umd12ddi.dll`), separates `SCacheTmp`/`SCacheS`, resizes the store (`scache_x=32` → 512 MiB), redirects it to `D:\DevelopmentFiles\scache2` (survives package reinstalls) and flushes every 8 `AddLocalValue`. Warm hits reached 99.5% (96.9% vs 8% cold) and took a native boot to the menu in 3.2–3.7 min instead of 67.2 min; the store caps at 512 MiB with `idx` stalled at 576 KB, so new prologue entries are not yet reused. This replaces `psocache` as the persistent cache.
+- **Driver compile cache (`ones_scache.h`)** — shims the token/SID imports for `scache.dll` (the 9 `ShaderCache_*` exports used by `umd12ddi.dll`), separates `SCacheTmp`/`SCacheS`, resizes the store (`scache_x=32` → 512 MiB; since `.553` `scache_x=64` → 1 GiB: geometry 1→64 MiB/8,192 entries, 64 KiB→4 MiB/1,024, 16 MiB→1 GiB), redirects it to `D:\DevelopmentFiles\scache2` (survives package reinstalls) and flushes every 8 `AddLocalValue`. Warm hits reached 99.5% (96.9% vs 8% cold) and took a native boot to the menu in 3.2–3.7 min instead of 67.2 min; the .541 store capped at 512 MiB with `idx` stalled at 576 KB. `.553` adds `std::shared_mutex g_sc_rw` so provider calls cannot overlap the every-8-`AddLocal` auto-flush, which had corrupted `SCacheS`; the warm `.553` run kept 14,080/14,081 hits on the existing store. This replaces `psocache` as the persistent cache.
 - **Memory map (`ones_memmap.h`)** — VirtualQuery buckets and the top 48 regions, served over `GET /api/one-s-mem`.
-- **Tracing and probes (`d3d12_trace.h`, `ones_compute.h`, `ones_staging.h`, `ones_transfer.h`)** — PSO worker lifecycle, shader/model tracing, staging-ring diagnostics, `trt_thread_dump` (all-thread snapshot via `NtGetNextThread`, labels from `SetThreadName`), watchdog triggers `main-cpu-stall`/`presents-stall`, `GET /api/one-s-dump`, `GET /api/one-s-mem`, and probe counters.
+- **Host endpoints and stack reap (`.554`–`.555`)** — `GET /api/one-s-host` reports host stats and `POST /api/one-s-drop-menu` (`ones_drop.h`, swapchain) drops orphan PSO records, receipts, dedupe refs and tags (frees only ~0.2–0.3 MiB: 23–30 records, 4 refs, 64 dedupe refs, 7,817–9,252 tags). `TrtBigStackRunner` auto-reaps idle PSO workers after 45 s (`g_big_stack_reap_seq`), 17 → 8–10 stacks of 16 MiB (−224 MiB).
+- **Tracing and probes (`d3d12_trace.h`, `ones_compute.h`, `ones_staging.h`, `ones_transfer.h`)** — PSO worker lifecycle, shader/model tracing, staging-ring diagnostics, `trt_thread_dump` (all-thread snapshot via `NtGetNextThread`, labels from `SetThreadName`), watchdog triggers `main-cpu-stall`/`presents-stall`, `GET /api/one-s-dump`, `GET /api/one-s-mem`, `GET /api/one-s-host`, and probe counters.
 
 ## PSO watchdog, SEH and abort policy
 
-Native DXIL compilation can take seconds to tens of seconds and a bad shader can crash the driver's LLVM-based compiler (`newbe`). The host therefore runs each PSO create on a dedicated worker (`TrtBigStackRunner`, a reused 16 MiB-stack thread per calling guest thread) with a timeout:
+Native DXIL compilation can take seconds to tens of seconds and a bad shader can crash the driver's LLVM-based compiler (`newbe`). The host therefore runs each PSO create on a dedicated worker (`TrtBigStackRunner`, a 16 MiB-stack thread reused per calling guest thread; `.555` reaps idle workers after 45 s, 17 → 8–10 stacks) with a timeout:
 
 - short timeout for stubs, 120 s after the .387 fix (was 20 s, which killed valid stub creates during contention);
 - 300 s for native/catalog creates, overridable with `TRT_PSO_TIMEOUT_MS`; `.392` also adds a 180 s legacy timeout only for shaders >64 KiB;
@@ -81,7 +85,7 @@ Known limits:
 
 - `psocache=1` still causes device removal on `GetCachedBlob` for native SM 6 PSOs (`0x887a0005` then `0x887a0020`) and stays disabled in `ones_psocache.h`; `ones_scache.h` is the working driver compile cache.
 - Native-first is slow: in .388, 64 logged `native gfx pso ok` creates summed ≈630 s (median 1.47 s, max 55.1 s), and C++ host logs show 4.5–4.7 cores busy while four `newbe` compiles run. Catalog-first (.393–.398) measured 1.24 PSO/s (≈86 min for ~6,370 PSOs) native-first vs ≥10.4 PSO/s catalog (stage 5 in ~10–13 min), about 8–10× faster.
-- The native manual START path hits the UWP ceiling: `CreatePlacedResource`/`CreateComputePipelineState 0x8007000e` at `priv` 5,085–5,097 of 5,120 MiB (.530), and in .541 the device was removed with `887a0020` at 6,759 s / `priv` 5,089 MiB. The guest exe budget table carries a 6-byte patch (`id 0xd5` Static PSARC 9.25 → 32 MiB, `id 3` CPU Mem 1,092 → 1,792 MiB, kind=2 constant `0x31a200000` → `0x345e00000`) that cleared the `Static PSARC` allocator assertion; the host stack overflow (`0xc00000fd`) in the device-lost path is still open.
+- The native START path hits the UWP ceiling: `CreatePlacedResource`/`CreateComputePipelineState 0x8007000e` at `priv` 5,085–5,097 of 5,120 MiB (.530), `887a0020` at 6,759 s / `priv` 5,089 MiB (.541), and in `.555` the guest page-commit fault in `LOADING_HEAP` (`0xc0000005` at `0x932fe00000`, `tlou-i-l.exe+0x257b184`) at `priv` 5,101–5,105 MiB after ~13 min of load. The guest exe budget table carries a 6-byte patch (`id 0xd5` Static PSARC 9.25 → 32 MiB, `id 3` CPU Mem 1,092 → 1,792 MiB, kind=2 constant `0x31a200000` → `0x345e00000`) that cleared the `Static PSARC` allocator assertion; the host stack overflow (`0xc00000fd`) in the device-lost path is still open. Full measurement table in [`why-no-prologue.md`](why-no-prologue.md): at OOM, guest arenas 1,497–1,573 MiB, guest chunks outside arenas 382–405, GPU heaps 618, placed resources 1,146–1,428, host `prot4` 682 and `prot20` 56, with 540–796 MiB of logical deferred pools unmaterialized — a ~540–800 MiB deficit that tuning does not close.
 
 ## Logging, telemetry and performance
 
@@ -89,9 +93,9 @@ Known limits:
 - `one-local` lines trace PSO routing (`native pick`, `native -> catalog ... reason=...`), worker events (`pso worker SEH fault`, `native compile abort`) and gfx results (`native gfx pso ok`, `gfx done hr=...`).
 - `harvest=1` writes untranslated DXIL blobs to `LocalState\miss\<ref>.dxil`; `submit_trace=1` traces per-submission GPU work; `shader_log`, `log_hot` and `quiet` tune verbosity.
 - Instrumentation added in .389–.541: `trt_thread_dump` (all-thread snapshot via `NtGetNextThread`, labels from `SetThreadName`), watchdog triggers `main-cpu-stall`/`presents-stall`, `GET /api/one-s-dump`, `GET /api/one-s-mem`.
-- In .388 the renderer held 46–58 fps during stage 5 while shader compilation ran; in .541 the prologue loaded at ~45 fps. The bottleneck is memory and compiler/cache throughput, not presentation rate.
+- In .388 the renderer held 46–58 fps during stage 5 while shader compilation ran; in .555 the prologue loaded at ~43–45 fps. The bottleneck is memory, not presentation rate; lazy PSOs removed pipeline creation as the boot bottleneck.
 
-## Test status through .541
+## Test status through .555
 
 Verified on the console:
 
@@ -105,14 +109,17 @@ Verified on the console:
 - .520 native boot with `ones_scache.h` reaches the menu with the rendered native background (`docs/shot-520-menu.png`): 67.2 min cold-ish vs 3.2–3.7 min warm (99.5% hits);
 - .530 6-byte guest exe budget patch clears the `Static PSARC` allocator assertion (5/5 before the patch);
 - .540–.541 `mixed_models()` cuts `80070057` failures to 11 (vs 73) with no SEH, timeouts, aborts or HALT, loading 110 min to ~4,950 PSOs / `priv` 5,089 MiB.
+- .542–.543 lazy native PSOs finish "Building Shaders" in ~6.5 min instead of ~19 h serialized; `LazyPso` holds 1,607 records in ~1 MB.
+- .544–.553 `ram2` + `ring128` cut the `gpu` ledger to 618 MiB (−1,044 MiB `commit_private` at the menu); the 1 GiB scache with `g_sc_rw` flush serialization kept 14,080/14,081 warm hits.
+- .554–.555 `GET /api/one-s-host`, `POST /api/one-s-drop-menu` (~0.2–0.3 MiB freed, hygiene only) and the 45 s stack reap (17 → 8–10 stacks, −224 MiB). `.555` reaches the menu with the rendered background (`docs/shot-555-menu.png`, `docs/shot-555-story.png`; those captures use the P1 preload-nop test cfg) and loads the prologue ~13 min at ~43–45 fps before the ceiling.
 
 Pending verification:
 
-- the prologue scene: .541 stops at ~4,950 PSOs with device removal `887a0020` at 6,759 s; the character has not been seen or moved on screen;
-- freeing 200–300 MiB under the 5,120 MiB UWP ceiling and fixing the host `0xc00000fd` in the device-lost path;
-- extending the scache store past its 512 MiB cap (`val` 511 MB, `idx` stuck at 576 KB) so new prologue entries are reused across boots;
+- the playable scene: `.555` stops at the same ceiling after ~13 min loading (`.555` page-commit fault in `LOADING_HEAP`; P1 preload-nop reaches ~27.3 min); the character has not been seen or moved on screen;
+- closing the ~540–800 MiB deficit under the 5,120 MiB UWP ceiling (see [`why-no-prologue.md`](why-no-prologue.md)) and fixing the host `0xc00000fd` in the device-lost path;
+- confirming the 1 GiB scache keeps the new prologue entries across boots;
 - the old-pool/indirect `0x887a0006` hang (START in .400, menu loop in .470);
-- menu audio, physical controller input and save/reload; "Building Shaders" never completes in native mode (1–4% / 7–17%).
+- menu audio, physical controller input and save/reload; "Building Shaders" never completes in native mode (1–4% / 7–17%), which lazy PSOs now make non-blocking.
 
 ## See also
 

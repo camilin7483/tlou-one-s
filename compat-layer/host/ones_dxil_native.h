@@ -7,8 +7,11 @@
 // Reimplemented here from the published behaviour; no greenhouse code copied.
 #include <windows.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -44,8 +47,63 @@ inline bool native_wave_blacklist = true; // sm51.cfg native_wave_blacklist: rou
 inline bool native_fallback = true; // sm51.cfg native_fallback: catalog retry after a healthy-device native failure
 inline unsigned native_max_sm = 0x65; // sm51.cfg native_max_sm: scdxil supports DXIL <= 6.5
 inline std::string native_blacklist; // sm51.cfg native_blacklist=ref[,ref] (extra tags routed to catalog)
-inline int native_parallel = 2; // sm51.cfg native_parallel=1..8: max concurrent native DXIL creates
-inline std::atomic<bool> native_abort{false}; // worker timeout/fault: route rest of boot to catalog
+// .392 measured 4.33/6 cores used with parallel=2 (0.84 main + 3.5 workers)
+// on the UWP game envelope (4 exclusive + 2 shared CPUs); 4 fills the two
+// shared cores without oversubscribing newbe scratch. 6 only if CPU <5 cores.
+inline int native_parallel = 4; // sm51.cfg native_parallel=1..8: max concurrent native DXIL creates
+inline unsigned pso_timeout_ms_override = 0; // .551 sm51.cfg native_timeout_ms (0 = default)
+// lazy_pso: la biblioteca de PSOs del juego (Building Shaders) pide decenas de
+// miles de Create*PipelineState con DXIL nativo. En vez de compilarlos todos
+// con newbe (serializado en el driver, ~2.6 s medio -> horas), se crea ya un
+// PSO placeholder con los stubs SM5.1 (ms) y se guarda el descriptor original;
+// el primer bind (SetPipelineState/Reset/ClearState) compila el PSO real.
+inline bool lazy_pso = false;      // sm51.cfg lazy_pso=1
+inline unsigned lazy_pso_mb = 256; // sm51.cfg lazy_pso_mb: presupuesto de descriptores diferidos
+// Contained SEH faults per boot: isolated per tag, native-first stays alive
+// until this many distinct faults (d3d12_trace consults the counter).
+inline std::atomic<unsigned> native_seh_count{0};
+inline constexpr unsigned native_seh_limit = 6;
+// Worker timeout/fault flag. d3d12_trace.h raises it with exchange(true) on
+// any compile timeout/SEH and checks load() before queueing native work. The
+// old permanent bool stranded native-first on catalog/stub for the whole boot
+// after one incident; a cooldown window drains the in-flight workers and lets
+// fresh tags reach newbe again (the failed tags stay blocked per-tag in the
+// blacklist). Once native_seh_count reaches native_seh_limit the abort is
+// permanent for the boot: that many contained faults means newbe is unstable.
+struct NativeAbortFlag {
+  std::atomic<int64_t> until_ms{0};
+  static int64_t now_ms() { return static_cast<int64_t>(GetTickCount64()); }
+  static int64_t cooldown_ms() {
+    static const int64_t v = []() -> int64_t {
+      long ms = 0;
+      const char* s = getenv("TRT_NATIVE_ABORT_COOLDOWN_MS");
+      if (s && *s) ms = strtol(s, nullptr, 10);
+      if (ms <= 0) ms = 30000;
+      if (ms > 600000) ms = 600000;
+      return static_cast<int64_t>(ms);
+    }();
+    return v;
+  }
+  bool load(std::memory_order = std::memory_order_seq_cst) const {
+    const int64_t u = until_ms.load(std::memory_order_acquire);
+    if (u == 0) return false;
+    if (native_seh_count.load(std::memory_order_relaxed) >= native_seh_limit) return true;
+    return now_ms() < u;
+  }
+  bool exchange(bool v, std::memory_order = std::memory_order_seq_cst) {
+    const bool prev = load();
+    if (v) {
+      const int64_t now = now_ms();
+      const int64_t u = until_ms.load(std::memory_order_relaxed);
+      if (u == 0 || now >= u) until_ms.store(now + cooldown_ms(), std::memory_order_release);
+    } else {
+      until_ms.store(0, std::memory_order_release);
+    }
+    return prev;
+  }
+  void store(bool v, std::memory_order = std::memory_order_seq_cst) { exchange(v); }
+};
+inline NativeAbortFlag native_abort; // worker timeout/fault: native cooldown window
 inline bool dxil_cap_ok = false;
 inline int dxil_cap_p1_hits = 0, dxil_cap_p2_hits = 0;
 inline std::atomic<bool> dxil_device_sm66{false};
@@ -61,15 +119,20 @@ struct NativeCompileGate {
   int active = 0;
   // Returns false when native_abort was raised while waiting: callers must
   // stop queueing native work immediately instead of waiting for a slot.
+  // The timed wait also re-checks after the abort cooldown expires.
   bool acquire() {
     std::unique_lock<std::mutex> lk(mu);
     int lim = native_parallel;
     if (lim < 1) lim = 1;
     if (lim > 8) lim = 8;
-    cv.wait(lk, [&] { return active < lim || native_abort.load(std::memory_order_relaxed); });
-    if (native_abort.load(std::memory_order_relaxed)) return false;
-    ++active;
-    return true;
+    for (;;) {
+      if (native_abort.load(std::memory_order_relaxed)) return false;
+      if (active < lim) {
+        ++active;
+        return true;
+      }
+      cv.wait_for(lk, std::chrono::milliseconds(50));
+    }
   }
   void release() {
     {
@@ -99,6 +162,17 @@ struct NativeCompileHold {
   NativeCompileHold(const NativeCompileHold&) = delete;
   NativeCompileHold& operator=(const NativeCompileHold&) = delete;
 };
+
+// Per-PSO [device+0x224]=0x66 toggle is only valid when D3D12Core was brought
+// up with the SM cap patch (P1 default SM + P2 DDI clamp). With dxil_cap=0 /
+// catalog-first mode the device keeps SM5.1, and the raw Create*PipelineState
+// rejects the toggled value immediately (E_INVALIDARG, ms=0) while the
+// unsynchronized write races every other D3D12 call on the device. Mode 1
+// hybrid must therefore stay on catalog/stub unless the device is SM6.6.
+inline bool dxil_toggle_ok() { return dxil_cap_ok; }
+inline bool dxil_native_device_ready() {
+  return dxil_device_sm66.load(std::memory_order_acquire) || dxil_cap_ok;
+}
 
 // Native-first is only valid when the device actually came up at SM 6.6.
 // Otherwise degrade to catalog-first + per-PSO toggle (mode 1) for safety.
@@ -140,16 +214,22 @@ inline bool native_ref_has(const std::string& list, const char* tag8) {
 inline std::mutex& native_bl_mu() { static std::mutex m; return m; }
 inline std::string& native_bl_loaded() { static std::string s; return s; }
 inline std::string& native_bl_hard() { static std::string s; return s; }
+// Tags that failed in this boot for any reason (fail/timeout/seh/stub): never
+// sent back to newbe until the process restarts. File entries from an older
+// boot stay Soft (catalog first).
+inline std::string& native_bl_boot() { static std::string s; return s; }
 inline std::string native_bl_path() {
 #ifdef TIRAMISU_UWP_HOST
   const std::string& ls = longan::log_local_state();
-  if (!ls.empty()) return ls + "\\native_blacklist.txt";
+  // v2: only deterministic crashes are persisted. v1 from the catalog-first
+  // runs held cascade stubs that would force stubs over native compiles.
+  if (!ls.empty()) return ls + "\\native_blacklist2.txt";
 #endif
-  return "native_blacklist.txt";
+  return "native_blacklist2.txt";
 }
 
-inline bool native_bl_reason_hard(const char* line) {
-  // Reason token follows the 8-hex tag (e.g. "3963995e seh" or "0x... crash").
+inline bool native_bl_reason_is(const char* line, const char* want) {
+  // Reason token follows the 8-hex tag (e.g. "3963995e seh" or "0x... stub").
   const char* p = line;
   while (*p == ' ' || *p == '\t') ++p;
   int n = 0;
@@ -159,9 +239,20 @@ inline bool native_bl_reason_hard(const char* line) {
   const char* r = p;
   while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
   const size_t len = static_cast<size_t>(p - r);
-  return (len == 3 && _strnicmp(r, "seh", 3) == 0) ||
-         (len == 5 && _strnicmp(r, "crash", 5) == 0);
+  const size_t wl = strlen(want);
+  return len == wl && _strnicmp(r, want, wl) == 0;
 }
+
+inline bool native_bl_reason_hard(const char* line) {
+  // .540: "timeout" ya no es permanente. Los timeouts de .520/.530 salieron de
+  // la cola envenenada tras un SEH (cpu_ms=0) y dejaron tags baratos (p.ej.
+  // PS 567cb8c1) ruteados a catálogo para siempre; mezclado con un VS nativo
+  // eso daba 80070057 por PSO. Sólo seh/crash son deterministas.
+  return native_bl_reason_is(line, "seh") || native_bl_reason_is(line, "crash");
+}
+
+inline std::string& native_bl_stub() { static std::string s; return s; }
+inline std::atomic<unsigned>& stub_bl_count() { static std::atomic<unsigned> n{0}; return n; }
 
 inline void native_blacklist_load() {
   static std::once_flag once;
@@ -173,6 +264,7 @@ inline void native_blacklist_load() {
     std::string& s = native_bl_loaded();
     std::string& hard = native_bl_hard();
     char line[256];
+    size_t ntags = 0, nhard = 0;
     while (fgets(line, sizeof(line), f)) {
       const unsigned char* p = reinterpret_cast<const unsigned char*>(line);
       while (*p == ' ' || *p == '\t') ++p;
@@ -189,55 +281,108 @@ inline void native_blacklist_load() {
       if (!ok) continue;
       const char nx = static_cast<char>(p[8]);
       if (nx && nx != ' ' && nx != '\t' && nx != '\r' && nx != '\n' && nx != '#') continue;
+      // Stub blocks are per-boot runtime state only: a tag stubbed by an
+      // older boot must never mask a shader native can compile now.
+      if (native_bl_reason_is(line, "stub")) continue;
+      // .540: timeout entries written by the poisoned .520/.530 gate are inert.
+      if (native_bl_reason_is(line, "timeout")) continue;
       const std::string needle = std::string(tb) + "|";
-      if (s.find(needle) == std::string::npos) s += needle;
-      if (native_bl_reason_hard(line) && hard.find(needle) == std::string::npos) hard += needle;
+      if (s.find(needle) == std::string::npos) {
+        s += needle;
+        ++ntags;
+      }
+      if (native_bl_reason_hard(line) && hard.find(needle) == std::string::npos) {
+        hard += needle;
+        ++nhard;
+      }
     }
     fclose(f);
+    if (ntags || nhard) {
+      char m[160];
+      snprintf(m, sizeof(m), "one-local: native blacklist2 loaded tags=%zu hard=%zu", ntags, nhard);
+      dxil_log(m);
+    }
   });
 }
 
 inline void native_blacklist_persist(uint32_t tag, const char* reason) {
   native_blacklist_load();
+  // .540: sólo seh/crash se persisten; un timeout (cola bloqueada por otro
+  // fault) bloquea el tag en este boot pero se reintenta en el siguiente.
   const bool hard = reason && (_stricmp(reason, "seh") == 0 || _stricmp(reason, "crash") == 0);
+  const bool stub = reason && _stricmp(reason, "stub") == 0;
   char tb[9];
   snprintf(tb, sizeof(tb), "%08x", tag);
   const std::string needle = std::string(tb) + "|";
-  bool added = false;
+  bool added = false, persist = false;
   {
     std::lock_guard<std::mutex> lk(native_bl_mu());
-    std::string& s = native_bl_loaded();
-    if (s.find(needle) == std::string::npos) {
-      s += needle;
-      added = true;
-    }
-    if (hard) {
-      std::string& h = native_bl_hard();
-      if (h.find(needle) == std::string::npos) {
-        h += needle;
+    if (native_bl_boot().find(needle) == std::string::npos) native_bl_boot() += needle;
+    if (stub) {
+      std::string& st = native_bl_stub();
+      if (st.find(needle) == std::string::npos) {
+        st += needle;
+        stub_bl_count().fetch_add(1, std::memory_order_release);
         added = true;
+      }
+    } else {
+      // Every non-stub failure blocks the tag for the rest of the boot, so a
+      // failed tag is never sent to newbe again.
+      std::string& s = native_bl_loaded();
+      if (s.find(needle) == std::string::npos) {
+        s += needle;
+        added = true;
+      }
+      // Only seh/crash/timeout survive a reboot. fail/abort state stays in
+      // memory so the next boot (or fixed build) can retry.
+      if (hard) {
+        std::string& h = native_bl_hard();
+        if (h.find(needle) == std::string::npos) {
+          h += needle;
+          added = true;
+          persist = true;
+        }
       }
     }
   }
-  if (!added) return;
-  const std::string path = native_bl_path();
-  if (FILE* f = fopen(path.c_str(), "a")) {
-    fprintf(f, "%08x %s\n", tag, reason ? reason : "fail");
-    fclose(f);
+  if (persist) {
+    static std::mutex file_mu;
+    std::lock_guard<std::mutex> lk(file_mu);
+    const std::string path = native_bl_path();
+    if (FILE* f = fopen(path.c_str(), "a")) {
+      fprintf(f, "%08x %s\n", tag, reason ? reason : "crash");
+      fclose(f);
+    }
   }
+  if (!added) return;
   static std::atomic<unsigned> logs{0};
   if (logs.fetch_add(1) < 64) {
-    char m[176];
-    snprintf(m, sizeof(m), "one-local: native blacklist +%08x reason=%s", tag,
-             reason ? reason : "fail");
+    char m[192];
+    snprintf(m, sizeof(m), "one-local: native blacklist +%08x reason=%s%s", tag,
+             reason ? reason : "fail", persist ? "" : " runtime");
     dxil_log(m);
   }
 }
 
+inline bool stub_tag_blocked(uint32_t tag) {
+  native_blacklist_load();  // fill persisted stub entries before the count gate
+  if (stub_bl_count().load(std::memory_order_acquire) == 0) return false;
+  char tb[9];
+  snprintf(tb, sizeof(tb), "%08x", tag);
+  std::lock_guard<std::mutex> lk(native_bl_mu());
+  return native_ref_has(native_bl_stub(), tb);
+}
+
 // Hard = never send to newbe (deterministic crash/unsupported). Soft = prefer
-// catalog but allow native when the catalog has no translation (old persisted
-// entries from abort cascades must not permanently block a good shader).
+// catalog and stay there (failed tags are never retried native).
 enum class NativeBlock { Allow, Soft, Hard };
+
+// Tags whose catalog SM5.1 translation also faults newbe on an SM6.6 device
+// (0a03a696: CS 15248->62612 SEH on every create in .389b; ea3d7dad is the
+// same family). Native-first with stubs on goes straight to the stage stub.
+inline bool native_tag_force_stub(uint32_t tag) {
+  return tag == 0x0a03a696u || tag == 0xea3d7dadu;
+}
 
 inline NativeBlock native_tag_block(uint32_t tag, unsigned sm, const char** why = nullptr) {
   char tb[9];
@@ -247,10 +392,16 @@ inline NativeBlock native_tag_block(uint32_t tag, unsigned sm, const char** why 
     return NativeBlock::Hard;
   }
   // Deterministic newbe/scdxil null-deref (newbe+0x8ecb3, 49 8b 08, r8=0)
-  // reproduced on the 27108-byte CS 3963995e (.332-.336/.359/.387b) and on
-  // the .388 graphics pair f20df5fc/0e6cc934. All three have catalog SM5.1
-  // translations, so routing them to the catalog is safe.
-  if (tag == 0x3963995eu || tag == 0xf20df5fcu || tag == 0x0e6cc934u) {
+  // reproduced on the 27108-byte CS 3963995e (.332-.336/.359/.387b), on the
+  // .388 graphics pair f20df5fc/0e6cc934, and the .389b CS pair
+  // 0a03a696/ea3d7dad. All have catalog SM5.1 translations, so routing them
+  // to the catalog is safe (0a03a696 is additionally stubbed in mode 2).
+  // .392 gfx pair 71e5587d/fbd19fca: SEH in newbe.DLL (0xc0000005, cmp [rcx],0
+  // rcx=...ff000) at 59 min. Both tags have SM5.1 catalog entries; they stay
+  // hard-blocked here so even a fresh LocalState never sends them to newbe.
+  if (tag == 0x3963995eu || tag == 0xf20df5fcu || tag == 0x0e6cc934u ||
+      tag == 0x0a03a696u || tag == 0xea3d7dadu ||
+      tag == 0x71e5587du || tag == 0xfbd19fcau) {
     if (why) *why = "crash";
     return NativeBlock::Hard;
   }
@@ -277,6 +428,10 @@ inline NativeBlock native_tag_block(uint32_t tag, unsigned sm, const char** why 
       if (why) *why = "crash";
       return NativeBlock::Hard;
     }
+    if (native_ref_has(native_bl_boot(), tb)) {
+      if (why) *why = "failed";
+      return NativeBlock::Hard;
+    }
     if (native_ref_has(native_bl_loaded(), tb)) {
       if (why) *why = "persisted";
       return NativeBlock::Soft;
@@ -290,10 +445,11 @@ inline bool native_tag_blocked(uint32_t tag, unsigned sm, const char** why = nul
 }
 
 inline void native_stats_log(const char* why) {
-  char m[208];
-  snprintf(m, sizeof(m), "one-local: native stats %s picks=%u routed=%u fail=%u fallback=%u",
+  char m[224];
+  snprintf(m, sizeof(m), "one-local: native stats %s picks=%u routed=%u fail=%u fallback=%u seh=%u",
            why ? why : "?", native_pick_count.load(), native_route_count.load(),
-           native_fail_count.load(), native_fallback_count.load());
+           native_fail_count.load(), native_fallback_count.load(),
+           native_seh_count.load(std::memory_order_relaxed));
   dxil_log(m);
 }
 
@@ -402,12 +558,22 @@ inline void dxil_patch_cap() {
   if (dxil_cap_ok) return;
   static bool done = false;
   if (done) return;
+  // Hybrid catalog-first (mode 1) must keep the device at SM 5.1: with the
+  // SM 6.6 cap the UMD also sends catalog SM5.1 PSOs through the newbe path
+  // (.389b: SEH on a 62 KB translated CS), which is slow and fragile. Mode 1
+  // reaches native only for catalog misses via the per-PSO toggle.
+  if (dxil_native == 1) {
+    done = true;
+    dxil_log("DXILCAP skipped: catalog-first mode keeps device SM5.1");
+    return;
+  }
   HMODULE core = GetModuleHandleW(L"D3D12Core.dll");
   if (!core) core = LoadLibraryW(L"D3D12Core.dll");
   if (!core) {
     // D3D12Core may not be loaded yet on first call: retry before device
-    // creation instead of sealing the failure permanently.
-    dxil_log("DXILCAP no D3D12Core -- will retry");
+    // creation instead of sealing the failure permanently (log capped).
+    static std::atomic<unsigned> tries{0};
+    if (tries.fetch_add(1) < 4) dxil_log("DXILCAP no D3D12Core -- will retry");
     return;
   }
   done = true;
@@ -800,7 +966,11 @@ inline bool dxil_patch_scdll() {
 }
 
 inline void dxil_install() {
-  if (dxil_cap) dxil_patch_cap();
+  // Native-first (mode 2) requires the device to come up at SM 6.6: without
+  // the cap patch the original DXIL never reaches newbe. Honour dxil_native=2
+  // even if dxil_cap=0 was left in the cfg; mode 1 keeps SM 5.1 (dxil_patch_cap
+  // skips there) so catalog SM5.1 shaders stay on the legacy path.
+  if (dxil_cap || dxil_native >= 2) dxil_patch_cap();
   if (dxil_bed) dxil_bringup();
   dxil_patch_umd_scan();
 }

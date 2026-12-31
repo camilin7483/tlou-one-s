@@ -5,6 +5,7 @@
 #include <type_traits>
 #include <vector>
 #include <new>
+#include "../trt/ones_gpu.h"
 
 // GPU ledger (bridge_membudget.cpp): every native heap this proxy materializes
 // is charged so `guest memory` shows the D3D12 part of AppMemoryUsage.
@@ -59,7 +60,17 @@ class OneSHeap final : public ID3D12Heap1 {
   inline static std::atomic<unsigned> virtual_places_{0};
   inline static std::atomic<unsigned long long> virtual_bytes_{0};
   inline static std::atomic<unsigned long long> virtual_heap_bytes_{0};
+  // .392: honest memory accounting for deferred pools. A deferred proxy that
+  // is still unmaterialized counts in deferred_pool_bytes_ (logical pool
+  // bytes, not committed). Once virtualized per resource, its committed
+  // allocations count in virtual_live_bytes_, capped per pool at the pool
+  // size so reuse of a placement never double counts; materialized pools are
+  // in the GPU ledger (gpu_charge) instead. The three sets are disjoint.
+  inline static std::atomic<unsigned long long> virtual_live_bytes_{0};
+  inline static std::atomic<unsigned long long> deferred_pool_bytes_{0};
   bool virtual_heap_{};  // decided under mutex_: per-resource backing in use
+  unsigned long long virtual_live_{};  // committed bytes on this virtual pool, capped
+  bool counted_deferred_{};            // pool bytes currently in deferred_pool_bytes_
   inline static std::atomic<UINT> upload_live_{0};
   inline static std::atomic<UINT> lazy_count_{0};
   inline static std::atomic<UINT> resident_count_{0};
@@ -77,6 +88,11 @@ class OneSHeap final : public ID3D12Heap1 {
        upload_(upload),lazy_upload_(lazy),gpu_charged_(charged) {
     if(upload_||lazy_upload_)++upload_live_;
     if(lazy_upload_){++lazy_count_;++pending_lazy_;lazy_pending_=true;}
+    if(!heap_ && !upload_ && !lazy_upload_) {
+      counted_deferred_=true;
+      deferred_pool_bytes_.fetch_add(desc_.SizeInBytes,std::memory_order_relaxed);
+      publish_deferred();
+    }
     owner_->AddRef();
     std::lock_guard guard(list_mutex_);
     next_=list_;
@@ -94,6 +110,9 @@ class OneSHeap final : public ID3D12Heap1 {
       primary=upload_ && primary_upload_==upload_;
     }
     if(lazy_pending_)pending_lazy_.fetch_sub(1,std::memory_order_relaxed);
+    if(counted_deferred_){deferred_pool_bytes_.fetch_sub(desc_.SizeInBytes,std::memory_order_relaxed);counted_deferred_=false;}
+    if(virtual_live_){virtual_live_bytes_.fetch_sub(virtual_live_,std::memory_order_relaxed);virtual_live_=0;}
+    publish_deferred();
     if(!primary)gpu_release();
     if(upload_)upload_->Release();
     if(heap_)heap_->Release();
@@ -177,6 +196,11 @@ class OneSHeap final : public ID3D12Heap1 {
         heap_->Release();
         heap_=nullptr;
         return E_OUTOFMEMORY;
+      }
+      if(counted_deferred_) {
+        deferred_pool_bytes_.fetch_sub(desc_.SizeInBytes,std::memory_order_relaxed);
+        counted_deferred_=false;
+        publish_deferred();
       }
       {
         char msg[240];
@@ -379,6 +403,31 @@ class OneSHeap final : public ID3D12Heap1 {
   static unsigned virtual_places(){return virtual_places_.load();}
   static unsigned long long virtual_bytes(){return virtual_bytes_.load();}
   static unsigned long long virtual_heap_bytes(){return virtual_heap_bytes_.load();}
+  static unsigned long long deferred_committed_bytes(){return virtual_live_bytes_.load(std::memory_order_relaxed);}
+  static unsigned long long deferred_pool_bytes(){return deferred_pool_bytes_.load(std::memory_order_relaxed);}
+  static void publish_deferred(){
+    auto& g=trt_one_s::gpu;
+    g.deferred_committed_mib=static_cast<uint32_t>(virtual_live_bytes_.load(std::memory_order_relaxed)>>20);
+    g.deferred_pool_mib=static_cast<uint32_t>(deferred_pool_bytes_.load(std::memory_order_relaxed)>>20);
+  }
+  // .554: foto de los proxies vivos para el endpoint de drop (diagnostico).
+  // No toma mutex_ para no invertir el orden con lazy_bind (mutex_->list_mutex_).
+  struct Stats {
+    unsigned proxies=0,materialized=0,unmaterialized=0,virtual_pools=0;
+    unsigned long long materialized_bytes=0,deferred_bytes=0,virtual_pool_bytes=0,virtual_live=0;
+  };
+  static Stats stats(){
+    Stats s;
+    std::lock_guard guard(list_mutex_);
+    for(const OneSHeap* p=list_;p;p=p->next_){
+      ++s.proxies;
+      if(p->heap_){++s.materialized;s.materialized_bytes+=p->desc_.SizeInBytes;}
+      else if(p->virtual_heap_){++s.virtual_pools;s.virtual_pool_bytes+=p->desc_.SizeInBytes;}
+      else {++s.unmaterialized;s.deferred_bytes+=p->desc_.SizeInBytes;}
+    }
+    s.virtual_live=virtual_live_bytes_.load(std::memory_order_relaxed);
+    return s;
+  }
   D3D12_HEAP_PROPERTIES heap_properties() const { return desc_.Properties; }
   // A placement much smaller than its pool is worth backing per resource;
   // one that fills the pool keeps the materialized heap path.
@@ -439,7 +488,17 @@ class OneSHeap final : public ID3D12Heap1 {
     if(first) {
       virtual_heap_=true;
       virtual_heap_bytes_.fetch_add(desc_.SizeInBytes,std::memory_order_relaxed);
+      if(counted_deferred_) {
+        deferred_pool_bytes_.fetch_sub(desc_.SizeInBytes,std::memory_order_relaxed);
+        counted_deferred_=false;
+      }
     }
+    {
+      const unsigned long long room=desc_.SizeInBytes>virtual_live_?desc_.SizeInBytes-virtual_live_:0;
+      const unsigned long long add=alloc<room?alloc:room;
+      if(add){virtual_live_+=add;virtual_live_bytes_.fetch_add(add,std::memory_order_relaxed);}
+    }
+    publish_deferred();
     const unsigned n=virtual_places_.fetch_add(1,std::memory_order_relaxed)+1;
     const unsigned long long total=virtual_bytes_.fetch_add(alloc,std::memory_order_relaxed)+alloc;
     if(n<=16 || !(n&31)) {

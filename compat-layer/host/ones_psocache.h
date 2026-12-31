@@ -21,6 +21,10 @@
 // adapter LUID and the host DXIL knobs; a mismatch discards the file. Every
 // blob is checksum-verified before being handed to the driver, and any failed
 // cached create is retried once without the blob on a healthy device.
+//
+// DESHABILITADO en esta consola: la llamada al driver que produce el blob
+// (ID3D12PipelineState::GetCachedBlob) remueve el device. Ver
+// kNativeBlobStoreUsable abajo; psocache=1 se acepta pero no hace nada.
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
@@ -40,9 +44,22 @@ namespace trt_one_s {
 
 inline void psocache_log(const char* text) { trt_core_log(text); }
 
-// Only legacy SM5.1/DXBC PSOs are cached. GetCachedBlob on a native SM6.x PSO
-// created through the SM6.6 device caused DEVICE_REMOVED/DEVICE_HUNG in .387;
-// native PSOs are few after hybrid catalog-first and are compiled per boot.
+// El stack D3D12 de esta consola (D3D12Core.dll + umd12ddi.dll de Xbox) remueve
+// el device cuando se le pide serializar un PSO:
+//   ID3D12PipelineState::GetCachedBlob -> 0x887a0005 (DXGI_ERROR_DEVICE_REMOVED)
+//   GetDeviceRemovedReason()           -> 0x887a0020 (DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+// Reproducido en .387 (CS nativo SM6) y .389 (CS legacy SM5.1) en el primer
+// store, con el cache vacío (entries=0, sin replay); misma clase que
+// CreatePipelineLibrary nativo en .326/.327 (0x887a0005 + 0x887a0020).
+// GetCachedBlob es la única fuente de blobs cacheados, así que el cache no se
+// puede poblar en esta consola y queda apagado: psocache=1 se comporta como
+// psocache=0 (sin abrir archivo, sin lookup, sin llamada al driver). Cambiar
+// esta constante sólo si un driver/runtime posterior arregla la serialización.
+inline constexpr bool kNativeBlobStoreUsable = false;
+
+// Sólo se cachean PSOs legacy SM5.1/DXBC. GetCachedBlob sobre PSOs SM6.x
+// nativos también dio DEVICE_REMOVED en .387; además son pocos con híbrido
+// catalog-first y se compilan por boot.
 inline bool psocache_legacy_shader(const D3D12_SHADER_BYTECODE& c) {
   return !c.pShaderBytecode || c.BytecodeLength < 8 ||
          shader_model(c.pShaderBytecode, c.BytecodeLength) <= 0x51;
@@ -92,6 +109,12 @@ class PsoCache {
     static bool ok = false;
     std::call_once(once, [&]() {
       if (!pso_cache || pso_cache_mb <= 0 || !dev) return;
+      if (!kNativeBlobStoreUsable) {
+        // GetCachedBlob es fatal en este D3D12Core/UMD: no se abre el archivo
+        // ni se llama al driver; psocache=1 queda igual que psocache=0.
+        psocache_log("one-local: psocache off (driver GetCachedBlob removes the device on this D3D12 stack; blob cache disabled)");
+        return;
+      }
       ok = cache.init(dev);
     });
     return ok ? &cache : nullptr;
@@ -386,6 +409,7 @@ inline std::atomic<bool> g_psocache_store_disabled{false};
 
 inline void pso_store_blob(PsoCache& cache, const IndexKey& recipe, uint32_t sm,
                            void** out, REFIID riid, ID3D12Device* dev) {
+  if (!kNativeBlobStoreUsable) return;  // GetCachedBlob saca el device en esta consola
   if (!out || !*out || g_psocache_store_disabled.load(std::memory_order_relaxed)) return;
   if (dev && FAILED(dev->GetDeviceRemovedReason())) { ++gpu.psocache_fail; return; }
   ID3D12PipelineState* pso = nullptr;

@@ -34,6 +34,9 @@ inline void trt_dev_sm_write(ID3D12Device* dev, uint32_t v) {
   *reinterpret_cast<volatile uint32_t*>(
       reinterpret_cast<unsigned char*>(dev) + 0x224) = v;
 }
+// Reentrancy guard: dentro de la compilacion diferida de un PSO lazy el
+// Create*PipelineState debe compilar de verdad (no volver a diferir).
+inline bool& trt_tl_lazy_compile(){ thread_local bool v=false; return v; }
 // Driver shader compilation (SC_DLL) uses deep stack frames; guest worker
 // threads/fibers can run with small stacks. Run native PSO creation on a
 // dedicated 4 MiB-stack worker per calling thread. Every wait is bounded so a
@@ -42,6 +45,10 @@ inline void trt_dev_sm_write(ID3D12Device* dev, uint32_t v) {
 // still pending after 10 s logs "pso create slow" and keeps waiting. Jobs own
 // heap copies of their descriptor/GUID/out-slot, so abandoning a stuck worker
 // never leaves it pointing into caller stack.
+// .554: cola de retiro de workers de 16 MiB. El drop del menu la incrementa y
+// los workers ociosos salen solos (liberan su stack); tambien salen a los 45 s
+// sin trabajo para no dejar 272 MiB de stacks muertos tras "Building Shaders".
+inline std::atomic<unsigned> g_big_stack_reap_seq{0};
 struct TrtBigStackRunner {
   HANDLE req=nullptr, done=nullptr, th=nullptr;
   std::function<HRESULT()> job;
@@ -49,6 +56,8 @@ struct TrtBigStackRunner {
   std::atomic<DWORD> tid{0};
   bool timed_out=false, dead=false, faulted=false;
   DWORD exit_code=0;
+  unsigned reap_seen=0;
+  DWORD idle_ms=0;
   static int seh_filter(DWORD code){
     return code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION ||
            code==EXCEPTION_DATATYPE_MISALIGNMENT || code==EXCEPTION_IN_PAGE_ERROR;
@@ -71,7 +80,16 @@ struct TrtBigStackRunner {
     // catalog compiles ahead of native workers so FPS holds during warmup.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for(;;){
-      WaitForSingleObject(r->req, INFINITE);
+      const DWORD w=WaitForSingleObject(r->req, 500);
+      if(w==WAIT_TIMEOUT){
+        if(!r->job){
+          r->idle_ms+=500;
+          if(r->reap_seen!=g_big_stack_reap_seq.load(std::memory_order_relaxed)||r->idle_ms>=45000) break;
+        }
+        continue;
+      }
+      if(w!=WAIT_OBJECT_0)break;
+      r->idle_ms=0;
       if(!r->job)break;
       HRESULT h=E_FAIL;
       bool seh=false;
@@ -92,10 +110,17 @@ struct TrtBigStackRunner {
     job=nullptr;hr=E_FAIL;tid.store(0);timed_out=dead=faulted=false;exit_code=0;
   }
   bool start(){
-    if(th)return true;
+    if(th){
+      // .554: si el worker se retiro por idle/reap, reciclar handles y crear otro.
+      if(WaitForSingleObject(th,0)!=WAIT_OBJECT_0)return true;
+      CloseHandle(th);CloseHandle(req);CloseHandle(done);
+      th=req=done=nullptr;
+    }
     req=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!req || !done){reset();return false;}
+    reap_seen=g_big_stack_reap_seq.load(std::memory_order_relaxed);
+    idle_ms=0;
     // newbe's LLVM backend recurses deeply: old toggle threads used 16 MiB.
     th=CreateThread(nullptr,16u*1024u*1024u,&proc,this,0,nullptr);
     if(!th){reset();return false;}
@@ -173,7 +198,8 @@ inline DWORD trt_pso_timeout_ms(bool stub){
 inline HRESULT on_big_stack(const std::function<HRESULT()>& fn,
                             uint32_t tag_a=0,uint32_t tag_b=0,bool compute=false,
                             bool* timed_out=nullptr,bool stub=false,bool native_dxil=false,
-                            bool* seh_fault=nullptr,bool* aborted_by_peer=nullptr){
+                            bool* seh_fault=nullptr,bool* aborted_by_peer=nullptr,
+                            bool large=false){
   // Native and legacy budgets are separate: leaked newbe workers must never
   // exhaust the budget catalog/stub SM5.1 creates need to keep recovering.
   static std::atomic<unsigned> abandoned_native{0}, abandoned_other{0};
@@ -182,13 +208,17 @@ inline HRESULT on_big_stack(const std::function<HRESULT()>& fn,
   if(seh_fault)*seh_fault=false;
   if(aborted_by_peer)*aborted_by_peer=false;
   std::atomic<unsigned>* leaked=native_dxil?&abandoned_native:&abandoned_other;
-  const unsigned cap=native_dxil?32u:16u;
-  if(leaked->load(std::memory_order_relaxed)>=cap){
-    static std::atomic<unsigned> once_native{0}, once_other{0};
-    std::atomic<unsigned>* once=native_dxil?&once_native:&once_other;
-    if(once->fetch_add(1)==0)
-      trt_core_log(native_dxil?"one-local: native runner cap reached":"one-local: legacy runner cap reached");
+  // Native leaks still bound the native (newbe) path. Legacy leaks are only
+  // counted: an abandoned catalog worker must never block new catalog/stub
+  // creates (that cap caused the .388/.389b total create lockout).
+  if(native_dxil && leaked->load(std::memory_order_relaxed)>=32u){
+    static std::atomic<unsigned> once_native{0};
+    if(once_native.fetch_add(1)==0)trt_core_log("one-local: native runner cap reached");
     return DXGI_ERROR_UNSUPPORTED;
+  }
+  if(!native_dxil && leaked->load(std::memory_order_relaxed)>=16u){
+    static std::atomic<unsigned> once_other{0};
+    if(once_other.fetch_add(1)==0)trt_core_log("one-local: legacy workers leaked>=16 (continuing)");
   }
   for(int attempt=0;attempt<2;attempt++){
     auto*& r=trt_big_runner();
@@ -211,9 +241,34 @@ inline HRESULT on_big_stack(const std::function<HRESULT()>& fn,
                  (unsigned long)ms,(unsigned)tag_a,(unsigned)tag_b,(unsigned long)GetCurrentThreadId(),(unsigned long)r->tid.load());
       trt_core_log(msg);
     };
-    const DWORD limit=trt_pso_timeout_ms(stub);
+    DWORD limit=trt_pso_timeout_ms(stub);
+    // .552: override solo para compiles nativos (newbe): los stub/catalog
+    // conservan su presupuesto normal.
+    if(native_dxil && trt_one_s::pso_timeout_ms_override>=50u){
+      const unsigned ov=trt_one_s::pso_timeout_ms_override;
+      limit=(DWORD)(ov>1800000u?1800000u:ov);
+    }
+    // Native (newbe) compiles measured 25-55 s: cap at 120 s so a stuck driver
+    // call fails in 2 min, not 5. Legacy keeps a 30 s detection budget for
+    // small shaders, but SM5.1 catalog outputs above 64 KiB (wave / SM>6.5
+    // fallbacks: 135-160 KiB observed in .392) take 25-180 s in the UMD
+    // compiler; the old 30 s cap killed 5866de28, 7a16e020 and f383501e and
+    // left runtime stubs. Give only those large outputs a 180 s ceiling
+    // (TRT_PSO_TIMEOUT_MS can still lower it); they run on loader threads, so
+    // the budget is per call and never stalls a frame.
+    if(native_dxil && limit>120000u)limit=120000u;
+    if(!native_dxil){
+      // En device SM6.6 el catálogo SM5.1 y los stubs también pasan por newbe
+      // (lento y serializado): el cap de 30 s los mataba durante la congestión
+      // post-SEH. Mismo techo que los outputs largos.
+      const DWORD cap=(large||trt_one_s::dxil_device_sm66.load())?180000u:30000u;
+      if(limit>cap)limit=cap;
+    }
     bool abort_stop=false;
-    const HRESULT hr=r->wait_job(limit,10000,slow,&abort_stop);
+    // Sólo los workers nativos (newbe) reciben abort-stop tras un SEH/timeout.
+    // El fallback a catálogo/stub es la vía de recuperación: abort-stopped a
+    // los 20 s convertía un SEH en cascada de hr=887a0004 y HALTs ajenos.
+    const HRESULT hr=r->wait_job(limit,10000,slow,native_dxil?&abort_stop:nullptr);
     if(r->faulted){
       char msg[208];
       if(compute)
@@ -224,9 +279,15 @@ inline HRESULT on_big_stack(const std::function<HRESULT()>& fn,
                  (unsigned)tag_a,(unsigned)tag_b,(unsigned long)GetCurrentThreadId(),(unsigned long)r->tid.load());
       trt_core_log(msg);
       if(seh_fault)*seh_fault=true;
-      if(native_dxil && !trt_one_s::native_abort.exchange(true))
-        trt_core_log("one-local: native compile abort -> rest of boot uses catalog");
-      // Wake gate waiters immediately: they must route to catalog now.
+      trt_one_s::native_seh_count.fetch_add(1, std::memory_order_relaxed);
+      // Any worker fault (native OR catalog/SM5.1) aborts all in-flight
+      // workers and stops native entries for the rest of the boot.
+      const bool first=native_dxil? !trt_one_s::native_abort.exchange(true)
+                                  : !trt_one_s::native_abort.load(std::memory_order_relaxed);
+      if(first)
+        trt_core_log(native_dxil?"one-local: native compile abort -> rest of boot uses catalog/stub"
+                                 :"one-local: compile abort (legacy worker) -> degraded catalog/stub");
+      // Wake gate waiters immediately: they must route to catalog/stub now.
       trt_one_s::native_compile_gate().wake_all();
       if(r->th)WaitForSingleObject(r->th,2000);
       r->reset();delete r;r=nullptr;
@@ -244,7 +305,9 @@ inline HRESULT on_big_stack(const std::function<HRESULT()>& fn,
       return E_FAIL;
     }
     if(r->timed_out){
-      const unsigned n=leaked->fetch_add(1)+1;
+      // abort-stop: el worker sigue vivo en el driver, no se abandona; solo
+      // un timeout real consume el cupo (cap 32 -> 887a0004 ms=0 en loop).
+      const unsigned n=abort_stop?leaked->load(std::memory_order_relaxed):leaked->fetch_add(1)+1;
       const unsigned long long cpu=trt_thread_cpu_ms(r->th);
       if(abort_stop){
         if(aborted_by_peer)*aborted_by_peer=true;
@@ -268,8 +331,10 @@ inline HRESULT on_big_stack(const std::function<HRESULT()>& fn,
                    (unsigned long)limit,(unsigned)tag_a,(unsigned)tag_b,(unsigned long)GetCurrentThreadId(),(unsigned long)r->tid.load(),cpu,n);
         trt_core_log(msg);
 
-        if(native_dxil && !trt_one_s::native_abort.exchange(true)){
-          trt_core_log("one-local: native compile timeout -> rest of boot uses catalog");
+        if(!(native_dxil? trt_one_s::native_abort.exchange(true)
+                        : trt_one_s::native_abort.load(std::memory_order_relaxed))){
+          trt_core_log(native_dxil?"one-local: native compile timeout -> rest of boot uses catalog/stub"
+                                   :"one-local: legacy compile timeout -> degraded catalog/stub");
           trt_one_s::native_compile_gate().wake_all();
         }
       }
@@ -288,33 +353,61 @@ inline HRESULT on_big_stack(const std::function<HRESULT()>& fn,
 // newbe.DLL (LLVM SM6.6 backend) recurses deeply and can overflow the small
 // guest worker stacks; run native-toggle creates on a dedicated 16 MiB-stack
 // thread and join before returning.
-struct TrtToggleCtx {
-  ID3D12Device9* dev; bool compute; const void* desc; REFIID riid; void** out; HRESULT hr;
-};
-static DWORD WINAPI trt_toggle_thread_proc(LPVOID arg) {
-  auto* c = static_cast<TrtToggleCtx*>(arg);
-  if (c->compute)
-    c->hr = c->dev->CreateComputePipelineState(
-        static_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(c->desc), c->riid, c->out);
-  else
-    c->hr = c->dev->CreateGraphicsPipelineState(
-        static_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(c->desc), c->riid, c->out);
-  return 0;
-}
+// Native catalog-miss path on an SM5.1 device: caller holds pso_sm_mu_ unique
+// and has temporarily written [device+0x224]=0x66. Runs the driver call on
+// the gated 16 MiB worker (reused per thread), with SEH containment, abort
+// checks and timeout handling like every other compiler job.
 inline HRESULT trt_toggle_create(bool compute, ID3D12Device9* dev, const void* desc,
-                                 REFIID riid, void** out) {
-  TrtToggleCtx c{dev, compute, desc, riid, out, E_FAIL};
-  HANDLE h = CreateThread(nullptr, (SIZE_T)16 << 20, &trt_toggle_thread_proc, &c, 0, nullptr);
-  if (!h) {
-    if (compute)
-      return dev->CreateComputePipelineState(
-          static_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(desc), riid, out);
-    return dev->CreateGraphicsPipelineState(
-        static_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(desc), riid, out);
+                                 REFIID riid, void** out,
+                                 uint32_t tag_a=0, uint32_t tag_b=0,
+                                 bool* timed_out=nullptr, bool* seh_fault=nullptr,
+                                 bool* aborted_by_peer=nullptr) {
+  if(timed_out)*timed_out=false;
+  if(seh_fault)*seh_fault=false;
+  if(aborted_by_peer)*aborted_by_peer=false;
+  if(!dev || !desc) return E_INVALIDARG;
+  struct ToggleCall {
+    bool compute=false;
+    ID3D12Device9* dev=nullptr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gd{};
+    std::vector<unsigned char> cached;
+    GUID iid{}; void* out=nullptr;
+  };
+  std::shared_ptr<ToggleCall> c;
+  try{
+    c=std::make_shared<ToggleCall>();
+    c->compute=compute; c->dev=dev; c->iid=riid;
+    if(compute)c->cd=*static_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(desc);
+    else c->gd=*static_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(desc);
+    D3D12_CACHED_PIPELINE_STATE* cp=compute?&c->cd.CachedPSO:&c->gd.CachedPSO;
+    if(cp->pCachedBlob && cp->CachedBlobSizeInBytes){
+      auto* p=static_cast<const unsigned char*>(cp->pCachedBlob);
+      c->cached.assign(p,p+cp->CachedBlobSizeInBytes);
+      cp->pCachedBlob=c->cached.data();
+    }
+  }catch(...){ return E_OUTOFMEMORY; }
+  const std::function<HRESULT()> job=[c]{
+    c->out=nullptr;
+    if(c->compute)return c->dev->CreateComputePipelineState(&c->cd,c->iid,&c->out);
+    return c->dev->CreateGraphicsPipelineState(&c->gd,c->iid,&c->out);
+  };
+  if(trt_one_s::native_abort.load(std::memory_order_relaxed)){
+    if(aborted_by_peer)*aborted_by_peer=true;
+    return DXGI_ERROR_UNSUPPORTED;
   }
-  WaitForSingleObject(h, INFINITE);
-  CloseHandle(h);
-  return c.hr;
+  trt_one_s::NativeCompileHold gate(true);
+  if(!gate.held || trt_one_s::native_abort.load(std::memory_order_relaxed)){
+    if(aborted_by_peer)*aborted_by_peer=true;
+    return DXGI_ERROR_UNSUPPORTED;
+  }
+  bool to=false, seh=false, peer=false;
+  const HRESULT hr=on_big_stack(job,tag_a,tag_b,compute,&to,false,true,&seh,&peer);
+  if(timed_out)*timed_out=to;
+  if(seh_fault)*seh_fault=seh;
+  if(aborted_by_peer)*aborted_by_peer=peer;
+  if(!to && out)*out=c->out;
+  return hr;
 }
 inline void one_shader_result(const char* stage,const D3D12_SHADER_BYTECODE& code,HRESULT hr) {
   if(!(trt_log_mask & TRT_LOG_SHADER))return;
@@ -492,6 +585,104 @@ inline void trace12_heap(const char* api,const D3D12_HEAP_DESC* desc,void** out,
   trt_core_log(msg);
 }
 
+// Exact-description PSO dedupe (bounded, per-device). The driver recompiles
+// every Create*PipelineState even for an identical descriptor, and
+// PipelineStore only answers when the guest passes a receipt blob (4 entries).
+// TLOU repeats VS/PS pairs heavily during the stage-5 PSO build (.392:
+// 256 native gfx pso ok lines = 129 unique pairs). An immutable PSO created
+// earlier for the same IndexRecipe is returned with AddRef instead of being
+// compiled again. IndexRecipe ignores CachedPSO; calls with a supplied blob
+// keep the PipelineStore validation path unchanged.
+using trt_one_s::IndexKey;
+using trt_one_s::IndexRecipe;
+inline void log_pso_dedupe(const char* kind,uint32_t a,uint32_t b){
+  static std::atomic<unsigned> n{0};
+  const unsigned k=n.fetch_add(1,std::memory_order_relaxed)+1;
+  if(k<=64 || (k&255u)==0){
+    char m[160];
+    snprintf(m,sizeof(m),"one-local: pso dedupe hit kind=%s a=%08x b=%08x n=%u",
+             kind?kind:"?",(unsigned)a,(unsigned)b,k);
+    trt_core_log(m);
+  }
+}
+class OneSPsoDedupe {
+  struct Entry { IndexKey key{}; ID3D12PipelineState* raw=nullptr; };
+  static constexpr unsigned kEntries=64;
+  std::mutex mu_;
+  Entry entries_[kEntries]{};
+  unsigned next_=0;
+  ID3D12PipelineState* find(const IndexKey& key){
+    std::lock_guard<std::mutex> lk(mu_);
+    for(auto& e:entries_) if(e.raw && e.key==key){e.raw->AddRef();return e.raw;}
+    return nullptr;
+  }
+  void store(const IndexKey& key,ID3D12PipelineState* raw){
+    if(!raw || key==IndexKey{}) return;
+    ID3D12PipelineState* old=nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for(auto& e:entries_) if(e.raw && e.key==key) return;
+      auto& slot=entries_[next_++%kEntries];
+      raw->AddRef();old=slot.raw;slot.key=key;slot.raw=raw;
+    }
+    if(old)old->Release();
+  }
+public:
+  ~OneSPsoDedupe(){clear();}
+  // .554: devuelve cuantos PSOs retenidos se soltaron (para el drop del menu).
+  unsigned clear_and_count(){
+    Entry released[kEntries];
+    unsigned n=0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for(unsigned i=0;i<kEntries;++i){
+        released[i]=entries_[i];
+        if(entries_[i].raw)++n;
+        entries_[i]=Entry{};
+      }
+    }
+    for(auto& e:released) if(e.raw) e.raw->Release();
+    return n;
+  }
+  void clear(){clear_and_count();}
+  unsigned count() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(mu_));
+    unsigned n=0;
+    for(const auto& e:entries_) if(e.raw) ++n;
+    return n;
+  }
+  template<class Desc>
+  static bool key_of(const Desc& desc,IndexKey& out){
+    IndexRecipe h;
+    h.recipe(desc);
+    out=IndexKey{};
+    return h.finish(out) && out!=IndexKey{};
+  }
+  // Returns a fresh wrapper around the cached native PSO (one owned ref).
+  bool hit(ID3D12Device* owner,REFIID riid,void** out,const IndexKey& key){
+    if(!out)return false;
+    ID3D12PipelineState* raw=find(key);
+    if(!raw)return false;
+    void* wrapped=raw;
+    const HRESULT hr=trt_one_s::objects::Pipeline::wrap(owner,riid,&wrapped);
+    if(FAILED(hr) || !wrapped)return false;
+    *out=wrapped;
+    return true;
+  }
+  // Captures the native state behind a freshly wrapped PSO (AddRef owned by
+  // the cache until clear() or ring eviction). Only call for the descriptor
+  // whose key was computed; failed/fallback/stub paths skip this.
+  void capture(void* object,const IndexKey& key){
+    if(!object || key==IndexKey{})return;
+    ID3D12PipelineState* wrapped=nullptr;
+    if(FAILED(static_cast<IUnknown*>(object)->QueryInterface(IID_PPV_ARGS(&wrapped))) || !wrapped)
+      return;
+    auto* raw=trt_one_s::objects::unwrap(wrapped);
+    store(key,raw);
+    wrapped->Release();
+  }
+};
+
 // Used only with an actual ID3D12Device9. The factory returns a reference
 // which this object owns until the last guest reference has been released.
 class OneSDiagnosticDevice final : public ID3D12Device9 {
@@ -503,7 +694,13 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
   const bool indexed_;
   bool device_sm66_=false;
   trt_one_s::objects::PipelineStore receipts_;
+  OneSPsoDedupe pso_dedupe_;
   trt_one_s::objects::MinimumPairs minimum_;
+  // .554: lista de devices vivos para que el endpoint de drop suelte sus
+  // caches (dedupe/recibos) sin tocar objetos del guest.
+  inline static std::mutex drop_mu_;
+  inline static OneSDiagnosticDevice* drop_head_=nullptr;
+  OneSDiagnosticDevice* drop_next_=nullptr;
   // Bound transient driver allocation during parallel guest PSO warmup.
   // Serialize native compilation of translated CS and all other native PSO
   // creates so four workers never hold peak driver scratch at once.
@@ -577,6 +774,10 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
         adapter==0xd000)),portable_(translate_ && portable),indexed_(portable_ && useIndex && !trt_sm51_no_index) {
     device_sm66_ = trt_dev_sm_read(native_) == 0x66;
     trt_one_s::dxil_device_sm66.store(device_sm66_, std::memory_order_release);
+    trt_one_s::objects::g_lazy_hook=[](void* ctx,trt_one_s::objects::LazyPso& rec)->void*{
+      return static_cast<OneSDiagnosticDevice*>(ctx)->lazy_compile_pso(rec);
+    };
+    trt_one_s::objects::g_lazy_ctx=this;
     if(translate_){
       {
         char smm[176];
@@ -596,6 +797,102 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
       }
       trt_core_log("one-local: limited SM6.6 input translator / D3D12 SM5.1 output");
     }
+    {
+      std::lock_guard<std::mutex> lk(drop_mu_);
+      drop_next_=drop_head_;drop_head_=this;
+    }
+  }
+  unsigned drop_caches(unsigned& receipts_out,unsigned& dedupe_out){
+    receipts_out=receipts_.clear_and_count();
+    dedupe_out=pso_dedupe_.clear_and_count();
+    return receipts_out+dedupe_out;
+  }
+  static unsigned drop_all_devices(unsigned& receipts_out,unsigned& dedupe_out){
+    std::lock_guard<std::mutex> lk(drop_mu_);
+    unsigned n=0;receipts_out=0;dedupe_out=0;
+    for(auto* d=drop_head_;d;d=d->drop_next_){
+      unsigned r=0,dd=0;
+      n+=d->drop_caches(r,dd);
+      receipts_out+=r;dedupe_out+=dd;
+    }
+    return n;
+  }
+  // Compila el PSO real de una entrada lazy (llamado desde
+  // objects::lazy_pso_bind en el primer bind). Valida que los blobs DXIL
+  // originales sigan vivos, reconstruye la desc desde el registro compacto
+  // (LazyState + InputLayout del pool) y compila por el camino normal.
+  // Validacion SEH de los blobs DXIL (POD puro: va aparte porque __try no
+  // convive con variables con destructor como el vector del InputLayout).
+  static bool lazy_blobs_alive(const trt_one_s::objects::LazyPso& rec,const trt_one_s::objects::LazyState& st){
+    bool ok=true;
+    __try{
+      auto chk=[&](const void* p,uint64_t len,uint32_t tag)->bool{
+        if(!p||len<8||len>(4u<<20))return false;
+        const auto* b=static_cast<const uint8_t*>(p);
+        if(b[0]!='D'||b[1]!='X'||b[2]!='B'||b[3]!='C')return false;
+        uint32_t t=0;std::memcpy(&t,b+4,4);
+        return t==tag;
+      };
+      if(rec.kind==0){
+        if(rec.sz_a){ if(!chk(rec.ptr_a,rec.sz_a,rec.tag_a))ok=false; }
+        if(rec.sz_b){ if(!chk(rec.ptr_b,rec.sz_b,rec.tag_b))ok=false; }
+        auto chk2=[&](const D3D12_SHADER_BYTECODE& sh){ if(!sh.BytecodeLength)return; if(!sh.pShaderBytecode||sh.BytecodeLength>(4u<<20)){ok=false;return;}
+          const auto* b=static_cast<const uint8_t*>(sh.pShaderBytecode); if(b[0]!='D'||b[1]!='X'||b[2]!='B'||b[3]!='C')ok=false; };
+        chk2(st.gs);chk2(st.hs);chk2(st.ds);
+      }else{
+        if(!chk(rec.ptr_a,rec.sz_a,rec.tag_a))ok=false;
+      }
+    }__except(EXCEPTION_EXECUTE_HANDLER){ok=false;}
+    return ok;
+  }
+  ID3D12PipelineState* lazy_compile_pso(trt_one_s::objects::LazyPso& rec){
+    trt_one_s::objects::LazyState st;
+    if(!trt_one_s::objects::lazy_get_state(rec.state_idx,st))return nullptr;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> il;
+    if(rec.il_off!=0xffffffffu && !trt_one_s::objects::lazy_get_il(rec.il_off,rec.il_count,il))return nullptr;
+    if(!lazy_blobs_alive(rec,st)){
+      static std::atomic<unsigned> bv{};
+      if(bv.fetch_add(1)<16){char m[192];snprintf(m,sizeof(m),"one-local: lazy bind skip (blob gone) kind=%u a=%08x sz=%u", (unsigned)rec.kind,(unsigned)rec.tag_a,(unsigned)rec.sz_a);trt_core_log(m);}
+      return nullptr;
+    }
+    ID3D12PipelineState* real=nullptr;
+    LARGE_INTEGER q0,q1,f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
+    trt_tl_lazy_compile()=true;
+    HRESULT hr=E_FAIL;
+    if(rec.kind==0){
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC gd{};
+      gd.pRootSignature=st.rs;
+      gd.VS={rec.ptr_a,(SIZE_T)rec.sz_a};gd.PS={rec.ptr_b,(SIZE_T)rec.sz_b};
+      gd.DS=st.ds;gd.HS=st.hs;gd.GS=st.gs;
+      gd.StreamOutput={};gd.StreamOutput.RasterizedStream=st.so_rast;
+      gd.BlendState=st.blend;gd.SampleMask=st.sample_mask;
+      gd.RasterizerState=st.raster;gd.DepthStencilState=st.depth;
+      gd.InputLayout={il.empty()?nullptr:il.data(),(UINT)il.size()};
+      gd.IBStripCutValue=st.bstrip;gd.PrimitiveTopologyType=st.topo;
+      gd.NumRenderTargets=st.nrt;
+      for(UINT i=0;i<8;i++)gd.RTVFormats[i]=st.rtv[i];
+      gd.DSVFormat=st.dsv;gd.SampleDesc=st.sd;gd.NodeMask=st.node;gd.Flags=st.pflags;
+      gd.CachedPSO={};
+      hr=this->CreateGraphicsPipelineState(&gd,__uuidof(ID3D12PipelineState),reinterpret_cast<void**>(&real));
+    }else{
+      D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+      cd.pRootSignature=st.rs;cd.CS={rec.ptr_a,(SIZE_T)rec.sz_a};
+      cd.NodeMask=st.node;cd.Flags=st.pflags;cd.CachedPSO={};
+      hr=this->CreateComputePipelineState(&cd,__uuidof(ID3D12PipelineState),reinterpret_cast<void**>(&real));
+    }
+    trt_tl_lazy_compile()=false;
+    QueryPerformanceCounter(&q1);
+    const unsigned long long ms=(unsigned long long)(f.QuadPart?((q1.QuadPart-q0.QuadPart)*1000)/f.QuadPart:0);
+    static std::atomic<unsigned> ln{};
+    if((trt_log_mask & TRT_LOG_SHADER) && ln.fetch_add(1)<48){
+      char m[192];
+      snprintf(m,sizeof(m),"one-local: lazy bind compile kind=%u a=%08x b=%08x hr=%08lx ms=%llu",
+               (unsigned)rec.kind,(unsigned)rec.tag_a,(unsigned)rec.tag_b,(unsigned long)hr,ms);
+      trt_core_log(m);
+    }
+    if(SUCCEEDED(hr)&&real)return real;
+    if(real)real->Release();
+    return nullptr;
   }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override {
     if(!out)return E_POINTER;
@@ -618,7 +915,15 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
   ULONG STDMETHODCALLTYPE AddRef() override {return ++refs_;}
   ULONG STDMETHODCALLTYPE Release() override {
     ULONG count=--refs_;
-    if (!count) {minimum_.clear();receipts_.clear();native_->Release(); delete this;}
+    if (!count) {
+      {
+        std::lock_guard<std::mutex> lk(drop_mu_);
+        auto** p=&drop_head_;
+        while(*p && *p!=this)p=&(*p)->drop_next_;
+        if(*p)*p=drop_next_;
+      }
+      minimum_.clear();receipts_.clear();pso_dedupe_.clear();native_->Release(); delete this;
+    }
     return count;
   }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize, void *pData) override {
@@ -735,13 +1040,73 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
       pDesc=&local;
     }
     trt_one_s::PsoCache* const pso_cache=indexed_ ? trt_one_s::PsoCache::get(native_) : nullptr;
+    // Lazy native PSO: la biblioteca del juego se construye con placeholders
+    // stub (ms) y el PSO real se compila en el primer bind. Ver LazyPso.
+    const bool gfx_lazy_ok=trt_one_s::lazy_pso && native_mode>=1 && this->local() && indexed_ && orig_desc &&
+        gfx_native && !gfx_stub && !trt_tl_lazy_compile() &&
+        !supplied.pCachedBlob && supplied.CachedBlobSizeInBytes==0 &&
+        !orig_desc->StreamOutput.NumEntries && !orig_desc->StreamOutput.NumStrides;
+    bool do_lazy=gfx_lazy_ok && !trt_one_s::objects::lazy_pso_full(sizeof(trt_one_s::objects::LazyPso)+sizeof(trt_one_s::objects::LazyState)+64);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC lazy_desc{};
+    if(do_lazy){
+      lazy_desc=*pDesc;
+      lazy_desc.VS.pShaderBytecode=trt_one_s::stub_vs;lazy_desc.VS.BytecodeLength=sizeof(trt_one_s::stub_vs);
+      lazy_desc.PS.pShaderBytecode=trt_one_s::stub_ps;lazy_desc.PS.BytecodeLength=sizeof(trt_one_s::stub_ps);
+      lazy_desc.GS={};lazy_desc.HS={};lazy_desc.DS={};
+      lazy_desc.StreamOutput={};lazy_desc.StreamOutput.RasterizedStream=D3D12_SO_NO_RASTERIZED_STREAM;
+      lazy_desc.InputLayout.pInputElementDescs=nullptr;lazy_desc.InputLayout.NumElements=0;
+      lazy_desc.CachedPSO={};
+    }
     auto create=[&](){
-      bool need_native=false;
-      if(pDesc && native_mode==1 && !trt_one_s::dxil_device_sm66.load()){
-        auto chk=[&](const D3D12_SHADER_BYTECODE& c){
-          if(c.BytecodeLength && trt_one_s::shader_model(c.pShaderBytecode,c.BytecodeLength)>0x51) need_native=true;
+      // .545: PSO stub (catalogo/stub_missing) sin objeto nativo hasta el
+      // primer bind. La biblioteca de "Building Shaders" crea ~100k PSOs
+      // stub que casi nunca se dibujan; cada nativo cuesta KB en D3D12Core/UMD.
+      if(trt_one_s::lazy_pso && indexed_ && gfx_stub && pDesc && ppPipelineState &&
+         !trt_tl_lazy_compile() &&
+         !pDesc->CachedPSO.pCachedBlob && pDesc->CachedPSO.CachedBlobSizeInBytes==0 &&
+         riid==__uuidof(ID3D12PipelineState) && orig_desc){
+        auto tag_of=[](const D3D12_SHADER_BYTECODE& c)->uint32_t{
+          if(!c.pShaderBytecode || c.BytecodeLength<8)return 0;
+          uint32_t t=0;std::memcpy(&t,static_cast<const unsigned char*>(c.pShaderBytecode)+4,4);
+          return t;
         };
-        chk(pDesc->VS);chk(pDesc->PS);chk(pDesc->GS);chk(pDesc->HS);chk(pDesc->DS);
+        auto* d0=new(std::nothrow) trt_one_s::objects::DeferredPipeline(this);
+        if(d0){
+          trt_one_s::objects::lazy_pso_register_gfx(
+              reinterpret_cast<ID3D12PipelineState*>(d0),pDesc,
+              tag_of(pDesc->VS),tag_of(pDesc->PS),true);
+          if(trt_one_s::objects::lazy_pso_has(d0)){
+            *ppPipelineState=d0;
+            static std::atomic<unsigned> sl{};
+            if((trt_log_mask & TRT_LOG_SHADER) && sl.fetch_add(1)<16){
+              char lm[176];
+              snprintf(lm,sizeof(lm),"one-local: lazy stub deferred vs=%08x ps=%08x",
+                       (unsigned)gfx_vs,(unsigned)gfx_ps);
+              trt_core_log(lm);
+            }
+            return S_OK;
+          }
+          d0->Release();
+        }
+      }
+      const D3D12_GRAPHICS_PIPELINE_STATE_DESC* const nd=do_lazy?&lazy_desc:pDesc;
+      bool need_dxil=false;
+      if(nd){
+        auto chk=[&](const D3D12_SHADER_BYTECODE& c){
+          if(c.BytecodeLength && trt_one_s::shader_model(c.pShaderBytecode,c.BytecodeLength)>0x51) need_dxil=true;
+        };
+        chk(nd->VS);chk(nd->PS);chk(nd->GS);chk(nd->HS);chk(nd->DS);
+      }
+      const bool need_native=need_dxil && native_mode==1 && !trt_one_s::dxil_device_sm66.load() &&
+          trt_one_s::dxil_toggle_ok();
+      if(need_dxil && !need_native && !trt_one_s::dxil_device_sm66.load()){
+        static std::atomic<unsigned> once_tg{0};
+        if(once_tg.fetch_add(1)<4){
+          char tm[176];
+          snprintf(tm,sizeof(tm),"one-local: native toggle skipped (device SM5.1, cap_ok=%d); DXIL stays catalog/stub",
+                   trt_one_s::dxil_cap_ok?1:0);
+          trt_core_log(tm);
+        }
       }
       auto uncached=[&](const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d)->HRESULT {
         if(gfx_timeout)return DXGI_ERROR_UNSUPPORTED;
@@ -780,8 +1145,11 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
             gfx_abort_skip=true;
             return DXGI_ERROR_UNSUPPORTED;
           }
+          const bool large=d && (d->VS.BytecodeLength>65536u || d->PS.BytecodeLength>65536u ||
+              d->GS.BytecodeLength>65536u || d->HS.BytecodeLength>65536u ||
+              d->DS.BytecodeLength>65536u);
           bool to=false, seh=false, peer=false;
-          const HRESULT r=on_big_stack(job,gfx_vs,gfx_ps,false,&to,gfx_stub,dx_high,&seh,&peer);
+          const HRESULT r=on_big_stack(job,gfx_vs,gfx_ps,false,&to,gfx_stub,dx_high,&seh,&peer,large);
           if(seh)gfx_seh=true;
           if(peer)gfx_peer_abort=true;
           if(to)gfx_timeout=true;
@@ -800,7 +1168,8 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
         if(ok) trt_dev_sm_write(native_,0x66);
         const HRESULT r=trt_one_s::pso_cached_create(ok?0x66u:before,pDesc,native_,riid,ppPipelineState,pso_cache,
           [&](const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d){
-            return trt_toggle_create(false,native_,d,riid,ppPipelineState);
+            return trt_toggle_create(false,native_,d,riid,ppPipelineState,gfx_vs,gfx_ps,
+                                     &gfx_timeout,&gfx_seh,&gfx_peer_abort);
           });
         QueryPerformanceCounter(&q1);
         if(ok) trt_dev_sm_write(native_,before);
@@ -816,10 +1185,63 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
         return r;
       }
       std::shared_lock<std::shared_mutex> lk(pso_sm_mu_);
-      return trt_one_s::pso_cached_create(trt_dev_sm_read(native_),pDesc,native_,riid,ppPipelineState,pso_cache,uncached);
+      return trt_one_s::pso_cached_create(trt_dev_sm_read(native_),nd,native_,riid,ppPipelineState,pso_cache,uncached);
     };
-    HRESULT hr=indexed_?receipts_.create(this,pDesc,supplied,riid,ppPipelineState,create):create();
+    IndexKey gfx_dedupe_key{};
+    bool gfx_dedupe_valid=false, gfx_dedup_hit=false;
+    if(indexed_ && pDesc && !supplied.pCachedBlob && !supplied.CachedBlobSizeInBytes)
+      gfx_dedupe_valid=OneSPsoDedupe::key_of(*pDesc,gfx_dedupe_key);
+    HRESULT hr=E_FAIL;
+    const bool tl_lazy=trt_tl_lazy_compile();
+    if(gfx_dedupe_valid && !tl_lazy && pso_dedupe_.hit(this,riid,ppPipelineState,gfx_dedupe_key)){
+      hr=S_OK; gfx_dedup_hit=true;
+      log_pso_dedupe("gfx",gfx_vs,gfx_ps);
+    } else if(indexed_){
+      hr=receipts_.create(this,pDesc,supplied,riid,ppPipelineState,create);
+      if(SUCCEEDED(hr) && gfx_dedupe_valid && !tl_lazy && ppPipelineState && *ppPipelineState)
+        pso_dedupe_.capture(*ppPipelineState,gfx_dedupe_key);
+    } else hr=create();
+    if(SUCCEEDED(hr) && do_lazy && !tl_lazy && ppPipelineState && *ppPipelineState){
+      auto* rawstate=trt_one_s::objects::unwrap(static_cast<ID3D12PipelineState*>(*ppPipelineState));
+      trt_one_s::objects::lazy_pso_register_gfx(rawstate,orig_desc,gfx_vs,gfx_ps);
+      gfx_native=false;  // el PSO servido es el placeholder stub; el real se compila al bindear
+      static std::atomic<unsigned> lazy_log{};
+      if((trt_log_mask & TRT_LOG_SHADER) && lazy_log.fetch_add(1)<16){
+        char lm[176];
+        snprintf(lm,sizeof(lm),"one-local: lazy pso deferred vs=%08x ps=%08x (stub placeholder)",gfx_vs,gfx_ps);
+        trt_core_log(lm);
+      }
+    }
     if(FAILED(hr) && ppPipelineState)*ppPipelineState=nullptr;
+    bool gfx_stub_tried=false;
+    auto gfx_try_stub=[&](bool remember)->bool{
+      if(!trt_one_s::stub_missing || gfx_stub || gfx_stub_tried || !orig_desc)return false;
+      gfx_stub_tried=true;
+      try{ fallback_local=*orig_desc; }catch(...){ return false; }
+      fallback_local.VS.pShaderBytecode=trt_one_s::stub_vs;
+      fallback_local.VS.BytecodeLength=sizeof(trt_one_s::stub_vs);
+      fallback_local.PS.pShaderBytecode=trt_one_s::stub_ps;
+      fallback_local.PS.BytecodeLength=sizeof(trt_one_s::stub_ps);
+      fallback_local.GS={};fallback_local.HS={};fallback_local.DS={};
+      fallback_local.StreamOutput={};
+      fallback_local.StreamOutput.RasterizedStream=D3D12_SO_NO_RASTERIZED_STREAM;
+      fallback_local.InputLayout.pInputElementDescs=nullptr;
+      fallback_local.InputLayout.NumElements=0;
+      fallback_local.CachedPSO={};
+      pDesc=&fallback_local;
+      gfx_changed=true; gfx_native=false; gfx_stub=true; gfx_timeout=false;
+      gfx_abort_skip=false; gfx_seh=false; gfx_peer_abort=false;
+      ++trt_one_s::gpu.graphics_hits;
+      if(remember){
+        if(gfx_vs)trt_one_s::native_blacklist_persist(gfx_vs,"stub");
+        if(gfx_ps)trt_one_s::native_blacklist_persist(gfx_ps,"stub");
+      }
+      const HRESULT hr3=indexed_? receipts_.create(this,pDesc,D3D12_CACHED_PIPELINE_STATE{},riid,ppPipelineState,create):create();
+      trt_one_s::native_log_fallback(SUCCEEDED(hr3),0,gfx_vs,gfx_ps,hr3,"stub");
+      hr=hr3;
+      if(FAILED(hr) && ppPipelineState)*ppPipelineState=nullptr;
+      return SUCCEEDED(hr3);
+    };
     if(FAILED(hr) && native_mode>=1 && gfx_native && orig_desc && !device_lost_before){
       const HRESULT removed=native_->GetDeviceRemovedReason();
       const bool peer=gfx_abort_skip||gfx_peer_abort;
@@ -864,13 +1286,27 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
           trt_one_s::native_log_fallback(false,0,gfx_vs,gfx_ps,s2,"catalog-convert");
         }
       }
+      if(FAILED(hr) && removed==S_OK) gfx_try_stub(!peer);
+    }
+    if(FAILED(hr) && native_mode>=1 && orig_desc && !device_lost_before && !gfx_native){
+      const HRESULT removed=native_->GetDeviceRemovedReason();
+      const bool peer=gfx_abort_skip||gfx_peer_abort;
+      const char* why=peer?"abort":(gfx_timeout?"timeout":(FAILED(removed)?"device-lost":(gfx_seh?"seh":"fail")));
+      static std::atomic<unsigned> leg_log{0};
+      if(leg_log.fetch_add(1)<64){
+        char lm[208];
+        snprintf(lm,sizeof(lm),"one-local: legacy gfx fail vs=%08x ps=%08x hr=%08lx removed=%08lx reason=%s",
+                 (unsigned)gfx_vs,(unsigned)gfx_ps,(unsigned long)hr,(unsigned long)removed,why);
+        trt_core_log(lm);
+      }
+      if(removed==S_OK) gfx_try_stub(!peer);
     }
     const unsigned long long gfx_ms=elapsed_ms();
     if(SUCCEEDED(hr) && ppPipelineState && *ppPipelineState)
       trt_one_s::pso_tag_register(*ppPipelineState,gfx_vs,gfx_ps);
-    if(SUCCEEDED(hr) && gfx_native && (trt_log_mask & TRT_LOG_SHADER)){
+    if(SUCCEEDED(hr) && gfx_native && !gfx_dedup_hit && (trt_log_mask & TRT_LOG_SHADER)){
       static std::atomic<unsigned> ng{};
-      if(ng.fetch_add(1)<64){
+      if(ng.fetch_add(1)<256){
         char nm[192];
         snprintf(nm,sizeof(nm),"one-local: native gfx pso ok vs=%08x ps=%08x ms=%llu",
                  (unsigned)gfx_vs,(unsigned)gfx_ps,gfx_ms);
@@ -909,8 +1345,7 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
     D3D12_COMPUTE_PIPELINE_STATE_DESC fallback_local{};
     if(pDesc && !trt_one_s::skip_cs_refs.empty() && pDesc->CS.BytecodeLength>=8 && pDesc->CS.pShaderBytecode){
       uint32_t sk=0; std::memcpy(&sk,static_cast<const unsigned char*>(pDesc->CS.pShaderBytecode)+4,4);
-      char sb[16]; snprintf(sb,sizeof(sb),"%08x",(unsigned)sk);
-      if(strstr(trt_one_s::skip_cs_refs.c_str(),sb)){
+      if(trt_one_s::skip_cs_ref_hit(sk)){
         // Diagnostic: run a no-op stub CS instead of the suspect shader.
         local=*pDesc;
         local.CS.pShaderBytecode=trt_one_s::stub_cs;
@@ -970,7 +1405,41 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
     bool cs_stub=pDesc && pDesc->CS.pShaderBytecode==trt_one_s::stub_cs;
     bool cs_timeout=false;
     bool cs_abort_skip=false, cs_seh=false, cs_peer_abort=false;
+    const bool cs_lazy_ok=trt_one_s::lazy_pso && native_mode>=1 && this->local() && indexed_ && pre_convert &&
+        cs_native && source_size==0 && !cs_stub && !trt_tl_lazy_compile() &&
+        !supplied.pCachedBlob && supplied.CachedBlobSizeInBytes==0;
+    const bool do_lazy=cs_lazy_ok && !trt_one_s::objects::lazy_pso_full(sizeof(trt_one_s::objects::LazyPso));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC lazy_desc{};
+    if(do_lazy){
+      lazy_desc=*pDesc;
+      lazy_desc.CS.pShaderBytecode=trt_one_s::stub_cs;lazy_desc.CS.BytecodeLength=sizeof(trt_one_s::stub_cs);
+      lazy_desc.CachedPSO={};
+    }
     auto create=[&](){
+      if(trt_one_s::lazy_pso && indexed_ && cs_stub && pDesc && ppPipelineState &&
+         !trt_tl_lazy_compile() &&
+         !pDesc->CachedPSO.pCachedBlob && pDesc->CachedPSO.CachedBlobSizeInBytes==0 &&
+         riid==__uuidof(ID3D12PipelineState)){
+        uint32_t st=0;
+        if(pDesc->CS.pShaderBytecode && pDesc->CS.BytecodeLength>=8)
+          std::memcpy(&st,static_cast<const unsigned char*>(pDesc->CS.pShaderBytecode)+4,4);
+        auto* d0=new(std::nothrow) trt_one_s::objects::DeferredPipeline(this);
+        if(d0){
+          trt_one_s::objects::lazy_pso_register_cs(
+              reinterpret_cast<ID3D12PipelineState*>(d0),pDesc,st,true);
+          if(trt_one_s::objects::lazy_pso_has(d0)){
+            *ppPipelineState=d0;
+            static std::atomic<unsigned> sl{};
+            if((trt_log_mask & TRT_LOG_SHADER) && sl.fetch_add(1)<16){
+              char lm[160];
+              snprintf(lm,sizeof(lm),"one-local: lazy stub deferred cs=%08x",(unsigned)cs_tag);
+              trt_core_log(lm);
+            }
+            return S_OK;
+          }
+          d0->Release();
+        }
+      }
       auto native_call=[&](const D3D12_COMPUTE_PIPELINE_STATE_DESC& d,REFIID iid,void** out)->HRESULT {
         if(cs_timeout)return DXGI_ERROR_UNSUPPORTED;
         struct Call {
@@ -1003,8 +1472,9 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
           cs_abort_skip=true;
           return DXGI_ERROR_UNSUPPORTED;
         }
+        const bool large=d.CS.BytecodeLength>65536u;
         bool to=false, seh=false, peer=false;
-        const HRESULT r=on_big_stack(job,cs_tag,0,true,&to,cs_stub,dx_high,&seh,&peer);
+        const HRESULT r=on_big_stack(job,cs_tag,0,true,&to,cs_stub,dx_high,&seh,&peer,large);
         if(seh)cs_seh=true;
         if(peer)cs_peer_abort=true;
         if(to)cs_timeout=true;
@@ -1050,9 +1520,10 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
 #endif
         return native_call(*d,riid,ppPipelineState);
       };
-      const bool toggle=!source_size && pDesc && pDesc->CS.BytecodeLength &&
+      const D3D12_COMPUTE_PIPELINE_STATE_DESC* const nd=do_lazy?&lazy_desc:pDesc;
+      const bool toggle=!do_lazy && !source_size && pDesc && pDesc->CS.BytecodeLength &&
           (native_mode==1 || (native_mode==0 && forced_native)) &&
-          !trt_one_s::dxil_device_sm66.load() &&
+          !trt_one_s::dxil_device_sm66.load() && trt_one_s::dxil_toggle_ok() &&
           trt_one_s::shader_model(pDesc->CS.pShaderBytecode,pDesc->CS.BytecodeLength)>0x51;
       if(toggle){
         std::unique_lock<std::shared_mutex> lk(pso_sm_mu_);
@@ -1062,7 +1533,8 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
         if(ok) trt_dev_sm_write(native_,0x66);
         const HRESULT r=trt_one_s::pso_cached_create(ok?0x66u:before,pDesc,native_,riid,ppPipelineState,pso_cache,
           [&](const D3D12_COMPUTE_PIPELINE_STATE_DESC* d){
-            return trt_toggle_create(true,native_,d,riid,ppPipelineState);
+            return trt_toggle_create(true,native_,d,riid,ppPipelineState,cs_tag,0,
+                                     &cs_timeout,&cs_seh,&cs_peer_abort);
           });
         QueryPerformanceCounter(&q1);
         if(ok) trt_dev_sm_write(native_,before);
@@ -1077,19 +1549,64 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
         return r;
       }
       std::shared_lock<std::shared_mutex> sm_lk(pso_sm_mu_);
-      return trt_one_s::pso_cached_create(trt_dev_sm_read(native_),pDesc,native_,riid,ppPipelineState,pso_cache,uncached);
+      return trt_one_s::pso_cached_create(trt_dev_sm_read(native_),nd,native_,riid,ppPipelineState,pso_cache,uncached);
     };
+    IndexKey cs_dedupe_key{};
+    bool cs_dedupe_valid=false;
+    if(indexed_ && pDesc && !supplied.pCachedBlob && !supplied.CachedBlobSizeInBytes)
+      cs_dedupe_valid=OneSPsoDedupe::key_of(*pDesc,cs_dedupe_key);
     LARGE_INTEGER pso_t0{},pso_t1{},pso_freq{};
     QueryPerformanceCounter(&pso_t0);
-    HRESULT hr=indexed_?receipts_.create(this,pDesc,supplied,riid,ppPipelineState,create):create();
+    HRESULT hr=E_FAIL;
+    const bool tl_lazy=trt_tl_lazy_compile();
+    if(cs_dedupe_valid && !tl_lazy && pso_dedupe_.hit(this,riid,ppPipelineState,cs_dedupe_key)){
+      hr=S_OK;
+      log_pso_dedupe("cs",cs_tag,0);
+    } else if(indexed_){
+      hr=receipts_.create(this,pDesc,supplied,riid,ppPipelineState,create);
+      if(SUCCEEDED(hr) && cs_dedupe_valid && !tl_lazy && ppPipelineState && *ppPipelineState)
+        pso_dedupe_.capture(*ppPipelineState,cs_dedupe_key);
+    } else hr=create();
+    if(SUCCEEDED(hr) && do_lazy && !tl_lazy && ppPipelineState && *ppPipelineState){
+      auto* rawstate=trt_one_s::objects::unwrap(static_cast<ID3D12PipelineState*>(*ppPipelineState));
+      trt_one_s::objects::lazy_pso_register_cs(rawstate,pre_convert,cs_tag);
+      cs_native=false;
+      static std::atomic<unsigned> lazy_log{};
+      if((trt_log_mask & TRT_LOG_SHADER) && lazy_log.fetch_add(1)<16){
+        char lm[176];
+        snprintf(lm,sizeof(lm),"one-local: lazy cs deferred ref=%08x (stub placeholder)",cs_tag);
+        trt_core_log(lm);
+      }
+    }
     if(FAILED(hr) && ppPipelineState)*ppPipelineState=nullptr;
+    bool cs_stub_tried=false;
+    auto cs_try_stub=[&](bool remember)->bool{
+      if(!trt_one_s::stub_missing || cs_stub || cs_stub_tried || !pre_convert)return false;
+      cs_stub_tried=true;
+      try{ fallback_local=*pre_convert; }catch(...){ return false; }
+      fallback_local.CS.pShaderBytecode=trt_one_s::stub_cs;
+      fallback_local.CS.BytecodeLength=sizeof(trt_one_s::stub_cs);
+      fallback_local.CachedPSO={};
+      pDesc=&fallback_local;
+      source_size=0;
+      source_tag=cs_tag;
+      cs_stub=true; cs_native=false; cs_timeout=false;
+      cs_abort_skip=false; cs_seh=false; cs_peer_abort=false;
+      ++trt_one_s::gpu.compute_hits;
+      if(remember)trt_one_s::native_blacklist_persist(cs_tag,"stub");
+      const HRESULT hr3=indexed_? receipts_.create(this,pDesc,D3D12_CACHED_PIPELINE_STATE{},riid,ppPipelineState,create):create();
+      trt_one_s::native_log_fallback(SUCCEEDED(hr3),5,cs_tag,0,hr3,"stub");
+      hr=hr3;
+      if(FAILED(hr) && ppPipelineState)*ppPipelineState=nullptr;
+      return SUCCEEDED(hr3);
+    };
     if(FAILED(hr) && native_mode>=1 && cs_native && pre_convert && !device_lost_before){
       const HRESULT removed=native_->GetDeviceRemovedReason();
       const bool peer=cs_abort_skip||cs_peer_abort;
       const char* why=peer?"abort":(cs_timeout?"timeout":(FAILED(removed)?"device-lost":(cs_seh?"seh":"fail")));
       const unsigned csm=trt_one_s::shader_model(pre_convert->CS.pShaderBytecode,pre_convert->CS.BytecodeLength);
       // Only the PSO that actually faulted/timed out is persisted; peer abort
-      // victims fall back to the catalog without polluting the blacklist.
+      // victims fall back to the catalog/stub without polluting the blacklist.
       if(!peer)trt_one_s::native_blacklist_persist(cs_tag,why);
       trt_one_s::native_log_fail(5,cs_tag,csm,hr,removed,why);
       if(removed==S_OK && trt_one_s::native_fallback){
@@ -1101,6 +1618,7 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
           source_size=pre_convert->CS.BytecodeLength;
           source_tag=cs_tag;
           cs_stub=fallback_local.CS.pShaderBytecode==trt_one_s::stub_cs;
+          cs_native=false;
           cs_timeout=false;
           ++trt_one_s::gpu.compute_hits;
           const HRESULT hr2=indexed_? receipts_.create(this,pDesc,D3D12_CACHED_PIPELINE_STATE{},riid,ppPipelineState,create):create();
@@ -1111,6 +1629,20 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
           trt_one_s::native_log_fallback(false,5,cs_tag,0,s2,"catalog-convert");
         }
       }
+      if(FAILED(hr) && removed==S_OK) cs_try_stub(!peer);
+    }
+    if(FAILED(hr) && native_mode>=1 && pre_convert && !device_lost_before && !cs_native){
+      const HRESULT removed=native_->GetDeviceRemovedReason();
+      const bool peer=cs_abort_skip||cs_peer_abort;
+      const char* why=peer?"abort":(cs_timeout?"timeout":(FAILED(removed)?"device-lost":(cs_seh?"seh":"fail")));
+      static std::atomic<unsigned> leg_log{0};
+      if(leg_log.fetch_add(1)<64){
+        char lm[208];
+        snprintf(lm,sizeof(lm),"one-local: legacy cs fail ref=%08x hr=%08lx removed=%08lx reason=%s",
+                 (unsigned)cs_tag,(unsigned long)hr,(unsigned long)removed,why);
+        trt_core_log(lm);
+      }
+      if(removed==S_OK) cs_try_stub(!peer);
     }
     if(SUCCEEDED(hr) && ppPipelineState && *ppPipelineState)
       trt_one_s::pso_tag_register(*ppPipelineState,cs_tag,0);
@@ -1141,9 +1673,13 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
   HRESULT STDMETHODCALLTYPE CreateCommandList(UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *pCommandAllocator, ID3D12PipelineState *pInitialState, REFIID riid, void **ppCommandList) override {
     Check observe(this,Metric::create_list);
     if(indexed_)pInitialState=trt_one_s::objects::unwrap(pInitialState);
+    if(auto* rw=trt_one_s::objects::lazy_pso_bind(pInitialState))pInitialState=trt_one_s::objects::unwrap(rw);
+    else if(trt_one_s::objects::lazy_is_deferred(pInitialState))pInitialState=nullptr;
     HRESULT hr=native_->CreateCommandList(nodeMask,type,pCommandAllocator,pInitialState,riid,ppCommandList);
+    { static std::atomic<unsigned> cl_log{0};
+      if(cl_log.fetch_add(1,std::memory_order_relaxed)<40){char m[160];snprintf(m,sizeof(m),"one-local: cl create node=%u type=%u hr=%08x",nodeMask,(unsigned)type,(unsigned)hr);trt_core_log(m);} }
     if(indexed_ && type<=D3D12_COMMAND_LIST_TYPE_COPY && hr==S_OK && ppCommandList && *ppCommandList)
-      hr=trt_one_s::objects::List::wrapBound(this,riid,ppCommandList,minimum_,pInitialState);
+      hr=trt_one_s::objects::List::wrapBound(this,riid,ppCommandList,minimum_,pInitialState,nodeMask,type);
     if (FAILED(hr)) {char m[128];snprintf(m,sizeof(m),"gpu-test: CreateCommandList hr=0x%08lx",(unsigned long)hr);trt_core_log(m);}
     note(trt_one_s::GpuStats::create_list,hr);
     return hr;
@@ -1184,6 +1720,12 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
     Check observe(this,Metric::descriptors);
     const HRESULT hr=native_->CreateDescriptorHeap(pDescriptorHeapDesc,riid,ppvHeap);
     if (FAILED(hr)) {char m[128];snprintf(m,sizeof(m),"gpu-test: CreateDescriptorHeap hr=0x%08lx",(unsigned long)hr);trt_core_log(m);}
+    { static std::atomic<unsigned> dh_log{0};
+      if(dh_log.fetch_add(1,std::memory_order_relaxed)<40 && pDescriptorHeapDesc){char m[176];
+        snprintf(m,sizeof(m),"one-local: dh created ptr=%p type=%u count=%u flags=%u node=%u hr=%08x",
+                 (SUCCEEDED(hr)&&ppvHeap)?*ppvHeap:nullptr,(unsigned)pDescriptorHeapDesc->Type,
+                 pDescriptorHeapDesc->NumDescriptors,(unsigned)pDescriptorHeapDesc->Flags,
+                 pDescriptorHeapDesc->NodeMask,(unsigned)hr);trt_core_log(m);} }
     note(trt_one_s::GpuStats::descriptors,hr);
     return hr;
   }
@@ -1416,6 +1958,15 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
   HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppvHeap) override {
     Check observe(this,Metric::query_heap);
     const HRESULT hr=native_->CreateQueryHeap(pDesc,riid,ppvHeap);
+    if (SUCCEEDED(hr) && pDesc && ppvHeap && *ppvHeap) {
+      // Registra el desc real (tipo/count/node) para el guard del wrapper List.
+      // ts_mask queda en 0 a proposito: D3D12Core registra el rechazo en la
+      // lista pero ya encolo el EndQuery(TIMESTAMP) al UMD, y ese DDI es el que
+      // tumba el device (887a0020). No se sondea con un EndQuery real: el
+      // sondeo repetiria el DDI malo sobre el device vivo.
+      unsigned ts_mask=0;
+      trt_one_s::objects::query_heap_register(*ppvHeap,pDesc,this,native_,ts_mask);
+    }
     if (FAILED(hr)) {char m[128];snprintf(m,sizeof(m),"gpu-test: CreateQueryHeap hr=0x%08lx",(unsigned long)hr);trt_core_log(m);}
     note(Metric::query_heap,hr);
     return hr;
@@ -1587,8 +2138,23 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
         stream_abort_skip=true;
         return DXGI_ERROR_UNSUPPORTED;
       }
+      bool large=false;
+      if(d->pPipelineStateSubobjectStream){
+        const auto* p=static_cast<const unsigned char*>(d->pPipelineStateSubobjectStream);
+        for(size_t pos=0;pos+sizeof(unsigned)<=d->SizeInBytes;){
+          unsigned tag=0; memcpy(&tag,p+pos,sizeof(tag));
+          const size_t n=trt_one_s::OneSStream::size(tag);
+          if(!n || pos+n>d->SizeInBytes)break;
+          if(tag>=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS && tag<=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS){
+            D3D12_SHADER_BYTECODE bc{};
+            memcpy(&bc,p+pos+offsetof(trt_one_s::OneSSubobject<D3D12_SHADER_BYTECODE>,value),sizeof(bc));
+            if(bc.BytecodeLength>65536u)large=true;
+          }
+          pos+=n;
+        }
+      }
       bool to=false, seh=false, peer=false;
-      const HRESULT r=on_big_stack(job,stag,0,false,&to,false,dx_high,&seh,&peer);
+      const HRESULT r=on_big_stack(job,stag,0,false,&to,false,dx_high,&seh,&peer,large);
       if(seh)stream_seh=true;
       if(peer)stream_peer_abort=true;
       if(to)stream_timeout=true;
@@ -1596,17 +2162,48 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
       return r;
     };
     auto create=[&]()->HRESULT {
+      std::unique_lock<std::mutex> pso_lock(pso_create_, std::defer_lock);
+      if(!trt_sm51_parallel_pso)pso_lock.lock();
+      // Mode 1 on an SM5.1 device: temporary per-PSO SM 0x66 toggle for the
+      // rare stream PSO that still carries DXIL (catalog misses). Only when
+      // the cap patch actually brought D3D12Core up for SM6; otherwise the
+      // toggle fails E_INVALIDARG and races the shared device field (.390).
+      const bool need_toggle=translate_ && pDesc && native_mode==1 && stream_native &&
+          !trt_one_s::dxil_device_sm66.load() && trt_one_s::dxil_toggle_ok();
+      if(need_toggle){
+        std::unique_lock<std::shared_mutex> sm_lk(pso_sm_mu_);
+        const uint32_t before=trt_dev_sm_read(native_);
+        const bool ok=(before==0x51 || before==0x66);
+        if(ok)trt_dev_sm_write(native_,0x66);
+        const HRESULT r=!pso_cache?native_stream(pDesc):
+          trt_one_s::pso_cached_create_stream(ok?0x66u:before,*active_stream,native_,riid,ppPipelineState,pso_cache,
+            [&](const D3D12_PIPELINE_STATE_STREAM_DESC* d){return native_stream(d);});
+        if(ok)trt_dev_sm_write(native_,before);
+        return r;
+      }
       // Serialize with the [device+0x224] shader-model toggle: a stream PSO
       // created while another thread holds the unique lock can otherwise be
       // routed by D3D12Core to newbe (SM6) with SM5.1 bytecode.
       std::shared_lock<std::shared_mutex> sm_lk(pso_sm_mu_);
-      std::unique_lock<std::mutex> pso_lock(pso_create_, std::defer_lock);
-      if(!trt_sm51_parallel_pso)pso_lock.lock();
       if(!pso_cache)return native_stream(pDesc);
       return trt_one_s::pso_cached_create_stream(trt_dev_sm_read(native_),*active_stream,native_,riid,ppPipelineState,pso_cache,
         [&](const D3D12_PIPELINE_STATE_STREAM_DESC* d){return native_stream(d);});
     };
-    HRESULT hr=indexed_?receipts_.create(this,pDesc,stream.supplied,riid,ppPipelineState,create):create();
+    IndexKey stream_dedupe_key{};
+    bool stream_dedupe_valid=false;
+    if(indexed_ && pDesc && !stream.supplied.pCachedBlob && !stream.supplied.CachedBlobSizeInBytes)
+      stream_dedupe_valid=OneSPsoDedupe::key_of(*pDesc,stream_dedupe_key);
+    HRESULT hr=E_FAIL;
+    if(stream_dedupe_valid && pso_dedupe_.hit(this,riid,ppPipelineState,stream_dedupe_key)){
+      hr=S_OK;
+      const uint32_t da=native_tag_count?native_tags_buf[0]:0;
+      const uint32_t db=native_tag_count>1?native_tags_buf[1]:0;
+      log_pso_dedupe("stream",da,db);
+    } else if(indexed_){
+      hr=receipts_.create(this,pDesc,stream.supplied,riid,ppPipelineState,create);
+      if(SUCCEEDED(hr) && stream_dedupe_valid && ppPipelineState && *ppPipelineState)
+        pso_dedupe_.capture(*ppPipelineState,stream_dedupe_key);
+    } else hr=create();
     if(FAILED(hr) && ppPipelineState)*ppPipelineState=nullptr;
     if(FAILED(hr) && translate_ && native_mode>=1 && stream_native && orig_stream && !device_lost_before){
       const HRESULT removed=native_->GetDeviceRemovedReason();
@@ -1666,8 +2263,10 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
   HRESULT STDMETHODCALLTYPE CreateCommandList1(UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS flags, REFIID riid, void **ppCommandList) override {
     Check observe(this,Metric::create_list);
     HRESULT hr=native_->CreateCommandList1(nodeMask,type,flags,riid,ppCommandList);
+    { static std::atomic<unsigned> cl1_log{0};
+      if(cl1_log.fetch_add(1,std::memory_order_relaxed)<40){char m[160];snprintf(m,sizeof(m),"one-local: cl1 create node=%u type=%u hr=%08x",nodeMask,(unsigned)type,(unsigned)hr);trt_core_log(m);} }
     if(indexed_ && type<=D3D12_COMMAND_LIST_TYPE_COPY && hr==S_OK && ppCommandList && *ppCommandList)
-      hr=trt_one_s::objects::List::wrapBound(this,riid,ppCommandList,minimum_,nullptr);
+      hr=trt_one_s::objects::List::wrapBound(this,riid,ppCommandList,minimum_,nullptr,nodeMask,type);
     if (FAILED(hr)) {char m[128];snprintf(m,sizeof(m),"gpu-test: CreateCommandList1 hr=0x%08lx",(unsigned long)hr);trt_core_log(m);}
     note(trt_one_s::GpuStats::create_list,hr);
     return hr;

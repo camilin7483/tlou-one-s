@@ -11,6 +11,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <new>
 #include <thread>
 #include <string>
 
@@ -29,6 +30,10 @@ inline void pso_tag_register(const void* pso,uint32_t a,uint32_t b){
   g_pso_tags[pso]={a,b};
   if(g_pso_tags.size()>50000)g_pso_tags.clear();
 }
+// .554: el mapa de tags solo es diagnostico (psoring); se puede vaciar al soltar
+// el menu sin tocar objetos del guest.
+inline size_t pso_tag_count(){std::lock_guard<std::mutex> lk(g_pso_tag_mu);return g_pso_tags.size();}
+inline size_t pso_tag_clear(){std::lock_guard<std::mutex> lk(g_pso_tag_mu);const size_t n=g_pso_tags.size();g_pso_tags.clear();return n;}
 inline std::pair<uint32_t,uint32_t> pso_tag_lookup(const void* pso){
   if(!pso)return {0,0};
   std::lock_guard<std::mutex> lk(g_pso_tag_mu);
@@ -132,6 +137,346 @@ template<class T> T* unwrap(T* ptr){
   auto i=r.entries.find(ptr);
   return i==r.entries.end()?ptr:static_cast<T*>(i->second);
 }
+// Lazy native PSO. La biblioteca "Building Shaders" del juego pide decenas de
+// miles de Create*PipelineState con DXIL nativo; newbe está serializado en el
+// driver (~2.6 s medio) y la carga tardaría horas. Se devuelve enseguida un PSO
+// placeholder con los stubs SM5.1 y se guarda el descriptor original; el primer
+// bind (SetPipelineState/Reset/ClearState) compila el PSO real por el camino
+// nativo de siempre y bindea ése. Los PSOs de la biblioteca que nunca se
+// dibujan no se compilan nunca.
+// .543: registro compacto (~64 B) en vez de copiar las descs completas
+// (gd+cd ≈ 640 B + shared_ptr + IL por PSO → ~110 MB con 118k): el estado de
+// render se interna por blob único, el InputLayout en un pool compartido y
+// VS/PS (o CS) quedan en el propio registro.
+struct LazyState {
+  ID3D12RootSignature* rs;
+  D3D12_SHADER_BYTECODE ds, hs, gs;
+  D3D12_BLEND_DESC blend;
+  D3D12_RASTERIZER_DESC raster;
+  D3D12_DEPTH_STENCIL_DESC depth;
+  DXGI_SAMPLE_DESC sd;
+  UINT sample_mask, node, so_rast;
+  D3D12_INDEX_BUFFER_STRIP_CUT_VALUE bstrip;
+  D3D12_PRIMITIVE_TOPOLOGY_TYPE topo;
+  UINT nrt;
+  DXGI_FORMAT dsv, rtv[8];
+  D3D12_PIPELINE_STATE_FLAGS pflags;
+};
+static_assert(std::is_trivially_copyable_v<LazyState>);
+struct LazyPso {
+  std::atomic<uint8_t> state{0};   // 0 pendiente, 1 compilando, 2 listo, 3 fallo
+  uint8_t kind=0;                  // 0 graphics, 1 compute
+  uint16_t pad=0;
+  uint32_t state_idx=0;            // indice en g_lazy_states
+  uint32_t il_off=0xffffffffu;     // offset (elementos) en g_lazy_il; 0xffffffff = sin InputLayout
+  uint32_t il_count=0;
+  uint32_t tag_a=0,tag_b=0;        // vs/ps o cs del DXIL original
+  const uint8_t* ptr_a=nullptr; const uint8_t* ptr_b=nullptr;
+  uint32_t sz_a=0,sz_b=0;
+  uint32_t pad2=0;
+  uint8_t host_only=0;             // 1 = DeferredPipeline propio (sin objeto nativo)
+  std::atomic<void*> real{nullptr};  // wrapper del PSO real (ref retenido)
+};
+static_assert(sizeof(LazyPso)<=96,"LazyPso debe seguir compacto");
+inline std::mutex g_lazy_mu;
+inline std::unordered_map<const void*,LazyPso*> g_lazy_map;
+inline std::vector<LazyPso*> g_lazy_orphans;   // .554: placeholders ya muertos, recogibles en el drop
+inline std::vector<LazyState> g_lazy_states;
+inline std::unordered_map<uint32_t,std::vector<uint32_t>> g_lazy_state_ix;
+inline std::vector<D3D12_INPUT_ELEMENT_DESC> g_lazy_il;
+inline std::unordered_map<uint32_t,std::vector<std::pair<uint32_t,uint32_t>>> g_lazy_il_ix;
+inline std::atomic<uint64_t> g_lazy_bytes{0};
+inline std::atomic<uint32_t> g_lazy_count{0};
+inline std::atomic<const void*> g_lazy_fast_raw[4096]{};
+inline std::atomic<const void*> g_lazy_fast_real[4096]{};
+using LazyCompileHook=void*(*)(void*,LazyPso&);
+inline LazyCompileHook g_lazy_hook=nullptr;
+inline void* g_lazy_ctx=nullptr;
+inline size_t lazy_budget_bytes(){ return trt_one_s::lazy_pso_mb?(size_t)trt_one_s::lazy_pso_mb<<20:(256ull<<20); }
+inline uint32_t lazy_hash(const void* data,size_t n){
+  const auto* p=static_cast<const uint8_t*>(data);uint32_t h=2166136261u;
+  for(size_t i=0;i<n;i++){h^=p[i];h*=16777619u;}
+  return h;
+}
+inline bool lazy_pso_full(size_t add){
+  if(g_lazy_count.load(std::memory_order_relaxed)>=160000)return true;
+  return g_lazy_bytes.load(std::memory_order_relaxed)+add>lazy_budget_bytes();
+}
+// Llamadas con g_lazy_mu tomado. Devuelve el indice del blob y suma a 'added'
+// solo si el estado es nuevo (AddRef de la root signature una vez por blob).
+inline uint32_t lazy_intern_state(const LazyState& s,size_t& added){
+  const uint32_t h=lazy_hash(&s,sizeof(s));
+  auto& bucket=g_lazy_state_ix[h];
+  for(uint32_t i:bucket)
+    if(!std::memcmp(&g_lazy_states[i],&s,sizeof(s)))return i;
+  const uint32_t idx=(uint32_t)g_lazy_states.size();
+  g_lazy_states.push_back(s);
+  if(s.rs)s.rs->AddRef();
+  bucket.push_back(idx);
+  added+=sizeof(LazyState);
+  return idx;
+}
+inline uint32_t lazy_intern_il(const D3D12_INPUT_ELEMENT_DESC* el,UINT n,size_t& added){
+  if(!n||!el)return 0xffffffffu;
+  const uint32_t h=lazy_hash(el,(size_t)n*sizeof(D3D12_INPUT_ELEMENT_DESC));
+  auto& bucket=g_lazy_il_ix[h];
+  for(auto& q:bucket)
+    if(q.second==n && !std::memcmp(&g_lazy_il[q.first],el,(size_t)n*sizeof(D3D12_INPUT_ELEMENT_DESC)))return q.first;
+  const uint32_t off=(uint32_t)g_lazy_il.size();
+  g_lazy_il.insert(g_lazy_il.end(),el,el+n);
+  bucket.push_back({off,n});
+  added+=(size_t)n*sizeof(D3D12_INPUT_ELEMENT_DESC);
+  return off;
+}
+inline void lazy_account(size_t added){
+  g_lazy_bytes.fetch_add(added);
+  g_lazy_count.fetch_add(1,std::memory_order_release);
+  trt_one_s::gpu.lazy_pso_count=g_lazy_count.load(std::memory_order_relaxed);
+  trt_one_s::gpu.lazy_pso_mb=(uint32_t)(g_lazy_bytes.load(std::memory_order_relaxed)>>20);
+}
+inline void lazy_pso_register_gfx(ID3D12PipelineState* raw,const D3D12_GRAPHICS_PIPELINE_STATE_DESC* orig,uint32_t vs,uint32_t ps,bool host_only=false){
+  if(!raw||!orig)return;
+  if(orig->InputLayout.NumElements>32)return;
+  try{
+    // Copia campo a campo (no asignacion de struct): deja el padding del blob
+    // en cero para que el interning por memcmp sea canonico.
+    LazyState st{};
+    st.rs=orig->pRootSignature;
+    st.ds.pShaderBytecode=orig->DS.pShaderBytecode;st.ds.BytecodeLength=orig->DS.BytecodeLength;
+    st.hs.pShaderBytecode=orig->HS.pShaderBytecode;st.hs.BytecodeLength=orig->HS.BytecodeLength;
+    st.gs.pShaderBytecode=orig->GS.pShaderBytecode;st.gs.BytecodeLength=orig->GS.BytecodeLength;
+    const auto& bs=orig->BlendState;
+    st.blend.AlphaToCoverageEnable=bs.AlphaToCoverageEnable;
+    st.blend.IndependentBlendEnable=bs.IndependentBlendEnable;
+    const UINT nrt=orig->NumRenderTargets>8?8:orig->NumRenderTargets;
+    for(UINT i=0;i<nrt;i++){
+      const auto& s=bs.RenderTarget[i];auto& d=st.blend.RenderTarget[i];
+      d.BlendEnable=s.BlendEnable;d.LogicOpEnable=s.LogicOpEnable;
+      d.SrcBlend=s.SrcBlend;d.DestBlend=s.DestBlend;d.BlendOp=s.BlendOp;
+      d.SrcBlendAlpha=s.SrcBlendAlpha;d.DestBlendAlpha=s.DestBlendAlpha;d.BlendOpAlpha=s.BlendOpAlpha;
+      d.LogicOp=s.LogicOp;d.RenderTargetWriteMask=s.RenderTargetWriteMask;
+    }
+    const auto& rz=orig->RasterizerState;
+    st.raster.FillMode=rz.FillMode;st.raster.CullMode=rz.CullMode;
+    st.raster.FrontCounterClockwise=rz.FrontCounterClockwise;st.raster.DepthBias=rz.DepthBias;
+    st.raster.DepthBiasClamp=rz.DepthBiasClamp;st.raster.SlopeScaledDepthBias=rz.SlopeScaledDepthBias;
+    st.raster.DepthClipEnable=rz.DepthClipEnable;st.raster.MultisampleEnable=rz.MultisampleEnable;
+    st.raster.AntialiasedLineEnable=rz.AntialiasedLineEnable;st.raster.ForcedSampleCount=rz.ForcedSampleCount;
+    st.raster.ConservativeRaster=rz.ConservativeRaster;
+    const auto& dp=orig->DepthStencilState;
+    st.depth.DepthEnable=dp.DepthEnable;st.depth.DepthWriteMask=dp.DepthWriteMask;st.depth.DepthFunc=dp.DepthFunc;
+    st.depth.StencilEnable=dp.StencilEnable;st.depth.StencilReadMask=dp.StencilReadMask;st.depth.StencilWriteMask=dp.StencilWriteMask;
+    st.depth.FrontFace.StencilFailOp=dp.FrontFace.StencilFailOp;st.depth.FrontFace.StencilDepthFailOp=dp.FrontFace.StencilDepthFailOp;
+    st.depth.FrontFace.StencilPassOp=dp.FrontFace.StencilPassOp;st.depth.FrontFace.StencilFunc=dp.FrontFace.StencilFunc;
+    st.depth.BackFace.StencilFailOp=dp.BackFace.StencilFailOp;st.depth.BackFace.StencilDepthFailOp=dp.BackFace.StencilDepthFailOp;
+    st.depth.BackFace.StencilPassOp=dp.BackFace.StencilPassOp;st.depth.BackFace.StencilFunc=dp.BackFace.StencilFunc;
+    st.sd.Count=orig->SampleDesc.Count;st.sd.Quality=orig->SampleDesc.Quality;
+    st.sample_mask=orig->SampleMask;
+    st.node=orig->NodeMask;
+    st.so_rast=orig->StreamOutput.RasterizedStream;
+    st.bstrip=orig->IBStripCutValue;
+    st.topo=orig->PrimitiveTopologyType;
+    st.nrt=orig->NumRenderTargets;
+    st.dsv=orig->DSVFormat;
+    for(UINT i=0;i<nrt;i++)st.rtv[i]=orig->RTVFormats[i];
+    st.pflags=orig->Flags;
+    auto rec=new(std::nothrow) LazyPso();
+    if(!rec)return;
+    rec->kind=0;rec->host_only=host_only?1:0;rec->tag_a=vs;rec->tag_b=ps;
+    rec->ptr_a=static_cast<const uint8_t*>(orig->VS.pShaderBytecode);rec->sz_a=(uint32_t)orig->VS.BytecodeLength;
+    rec->ptr_b=static_cast<const uint8_t*>(orig->PS.pShaderBytecode);rec->sz_b=(uint32_t)orig->PS.BytecodeLength;
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    if(g_lazy_map.find(raw)!=g_lazy_map.end()){delete rec;return;}
+    if(lazy_pso_full(sizeof(LazyPso)+sizeof(LazyState)+64)){delete rec;return;}
+    size_t added=sizeof(LazyPso);
+    rec->state_idx=lazy_intern_state(st,added);
+    if(orig->InputLayout.NumElements&&orig->InputLayout.pInputElementDescs){
+      rec->il_off=lazy_intern_il(orig->InputLayout.pInputElementDescs,orig->InputLayout.NumElements,added);
+      rec->il_count=orig->InputLayout.NumElements;
+    }
+    g_lazy_map.emplace(raw,rec);
+    lazy_account(added);
+  }catch(...){}
+}
+inline void lazy_pso_register_cs(ID3D12PipelineState* raw,const D3D12_COMPUTE_PIPELINE_STATE_DESC* orig,uint32_t cs,bool host_only=false){
+  if(!raw||!orig)return;
+  try{
+    LazyState st{};
+    st.rs=orig->pRootSignature;
+    st.node=orig->NodeMask;
+    st.pflags=orig->Flags;
+    auto rec=new(std::nothrow) LazyPso();
+    if(!rec)return;
+    rec->kind=1;rec->host_only=host_only?1:0;rec->tag_a=cs;
+    rec->ptr_a=static_cast<const uint8_t*>(orig->CS.pShaderBytecode);rec->sz_a=(uint32_t)orig->CS.BytecodeLength;
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    if(g_lazy_map.find(raw)!=g_lazy_map.end()){delete rec;return;}
+    if(lazy_pso_full(sizeof(LazyPso)+sizeof(LazyState))){delete rec;return;}
+    size_t added=sizeof(LazyPso);
+    rec->state_idx=lazy_intern_state(st,added);
+    g_lazy_map.emplace(raw,rec);
+    lazy_account(added);
+  }catch(...){}
+}
+inline bool lazy_get_state(uint32_t idx,LazyState& out){
+  std::lock_guard<std::mutex> lk(g_lazy_mu);
+  if(idx>=g_lazy_states.size())return false;
+  out=g_lazy_states[idx];
+  return true;
+}
+inline bool lazy_get_il(uint32_t off,uint32_t count,std::vector<D3D12_INPUT_ELEMENT_DESC>& out){
+  if(off==0xffffffffu||!count)return false;
+  std::lock_guard<std::mutex> lk(g_lazy_mu);
+  if((size_t)off+count>g_lazy_il.size())return false;
+  out.assign(g_lazy_il.begin()+off,g_lazy_il.begin()+off+count);
+  return true;
+}
+// Devuelve el wrapper del PSO real si 'raw' es un placeholder diferido;
+// nullptr si no es lazy o la compilación falló (el caller deja el stub).
+inline ID3D12PipelineState* lazy_pso_bind(ID3D12PipelineState* raw){
+  if(!raw)return nullptr;
+  if(g_lazy_count.load(std::memory_order_acquire)==0)return nullptr;
+  const size_t h=(reinterpret_cast<uintptr_t>(raw)>>4)%4096;
+  if(g_lazy_fast_raw[h].load(std::memory_order_acquire)==raw){
+    auto* r=static_cast<ID3D12PipelineState*>(const_cast<void*>(g_lazy_fast_real[h].load(std::memory_order_acquire)));
+    if(r)return r;
+  }
+  LazyPso* rec=nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    auto it=g_lazy_map.find(raw);
+    if(it==g_lazy_map.end())return nullptr;
+    rec=it->second;
+  }
+  void* r=rec->real.load(std::memory_order_acquire);
+  if(r){
+    g_lazy_fast_raw[h].store(raw,std::memory_order_release);
+    g_lazy_fast_real[h].store(r,std::memory_order_release);
+    return static_cast<ID3D12PipelineState*>(r);
+  }
+  uint8_t expect=0;
+  if(!rec->state.compare_exchange_strong(expect,1)){
+    if(rec->state.load()==3)return nullptr;
+    for(int i=0;i<3600 && rec->state.load()==1;++i)Sleep(50);
+    r=rec->real.load(std::memory_order_acquire);
+    if(!r)return nullptr;
+    g_lazy_fast_raw[h].store(raw,std::memory_order_release);
+    g_lazy_fast_real[h].store(r,std::memory_order_release);
+    return static_cast<ID3D12PipelineState*>(r);
+  }
+  void* rr=nullptr;
+  if(g_lazy_hook)rr=g_lazy_hook(g_lazy_ctx,*rec);
+  if(rr){
+    rec->real.store(rr,std::memory_order_release);
+    rec->state.store(2,std::memory_order_release);
+    g_lazy_fast_raw[h].store(raw,std::memory_order_release);
+    g_lazy_fast_real[h].store(rr,std::memory_order_release);
+    return static_cast<ID3D12PipelineState*>(rr);
+  }
+  rec->state.store(3,std::memory_order_release);
+  return nullptr;
+}
+inline bool lazy_pso_has(const void* raw){
+  if(!raw)return false;
+  std::lock_guard<std::mutex> lk(g_lazy_mu);
+  return g_lazy_map.find(raw)!=g_lazy_map.end();
+}
+inline bool lazy_is_deferred(const void* raw){
+  if(!raw || g_lazy_count.load(std::memory_order_acquire)==0) return false;
+  std::lock_guard<std::mutex> lk(g_lazy_mu);
+  auto it=g_lazy_map.find(raw);
+  return it!=g_lazy_map.end() && it->second && it->second->host_only;
+}
+// .545: quita un placeholder diferido del mapa al morir el wrapper. El
+// LazyPso se conserva (como los del camino nativo) para no liberar un PSO
+// que una command list pueda estar referenciando.
+inline void lazy_pso_drop(const void* raw){
+  if(!raw)return;
+  {
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    auto it=g_lazy_map.find(raw);
+    if(it!=g_lazy_map.end()){
+      // .554: el registro no se libera aqui (un bind concurrente puede tener el
+      // puntero); se guarda como huerfano para que el drop del menu lo cobre.
+      if(it->second)g_lazy_orphans.push_back(it->second);
+      g_lazy_map.erase(it);
+    }
+  }
+  const size_t h=(reinterpret_cast<uintptr_t>(raw)>>4)%4096;
+  if(g_lazy_fast_raw[h].load(std::memory_order_acquire)==raw){
+    g_lazy_fast_raw[h].store(nullptr,std::memory_order_release);
+    g_lazy_fast_real[h].store(nullptr,std::memory_order_release);
+  }
+}
+// .554: cobra los registros huerfanos (placeholder ya destruido por el guest).
+// Salta los que estan compilando ahora (state==1) para no pelear con un bind.
+inline void lazy_reap_orphans(unsigned& freed_recs,unsigned& freed_real){
+  std::lock_guard<std::mutex> lk(g_lazy_mu);
+  size_t keep=0;
+  for(size_t i=0;i<g_lazy_orphans.size();++i){
+    LazyPso* rec=g_lazy_orphans[i];
+    if(!rec)continue;
+    if(rec->state.load(std::memory_order_acquire)==1){g_lazy_orphans[keep++]=rec;continue;}
+    void* r=rec->real.exchange(nullptr,std::memory_order_acq_rel);
+    if(r){static_cast<ID3D12PipelineState*>(r)->Release();++freed_real;}
+    delete rec;
+    ++freed_recs;
+    g_lazy_count.fetch_sub(1,std::memory_order_relaxed);
+  }
+  g_lazy_orphans.resize(keep);
+  trt_one_s::gpu.lazy_pso_count=g_lazy_count.load(std::memory_order_relaxed);
+}
+// .545: placeholder host de un PSO stub que no crea objeto nativo en
+// D3D12Core/UMD hasta el primer bind (lazy_pso_bind -> lazy_compile_pso con
+// el desc stub). Implementa lo que el juego puede llamar de ID3D12PipelineState:
+// recipe privada (para PipelineStore/Pipeline::GetCachedBlob), QI, AddRef/Release.
+class DeferredPipeline final : public ID3D12PipelineState {
+  std::atomic<ULONG> refs_{1};
+  ID3D12Device* const owner_;
+  bool has_recipe_{false};
+  IndexKey recipe_{};
+public:
+  explicit DeferredPipeline(ID3D12Device* owner):owner_(owner){owner_->AddRef();}
+  ~DeferredPipeline(){lazy_pso_drop(this);owner_->Release();}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override{
+    if(!out)return E_POINTER;
+    *out=nullptr;
+    if(iid==__uuidof(IUnknown)||iid==__uuidof(ID3D12Object)||
+       iid==__uuidof(ID3D12DeviceChild)||iid==__uuidof(ID3D12Pageable)||
+       iid==__uuidof(ID3D12PipelineState)){
+      AddRef();*out=static_cast<ID3D12PipelineState*>(this);return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override{return ++refs_;}
+  ULONG STDMETHODCALLTYPE Release() override{auto n=--refs_;if(!n)delete this;return n;}
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid,void** out) override{
+    return owner_->QueryInterface(iid,out);
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid,UINT size,const void* data) override{
+    if(guid==recipeId && data && size==32){
+      std::memcpy(recipe_.data(),data,32);has_recipe_=true;return S_OK;
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID,const IUnknown*) override{return S_OK;}
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid,UINT* size,void* data) override{
+    if(!size)return E_INVALIDARG;
+    if(guid==recipeId && has_recipe_){
+      if(data){
+        if(*size<32){*size=32;return E_INVALIDARG;}
+        std::memcpy(data,recipe_.data(),32);
+      }
+      *size=32;return S_OK;
+    }
+    *size=0;return E_FAIL;
+  }
+  HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override{return S_OK;}
+  HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** out) override{
+    if(out)*out=nullptr;
+    return E_FAIL;
+  }
+};
 inline HRESULT pageables(UINT n,ID3D12Pageable* const*& src,std::vector<ID3D12Pageable*>& storage){
   if(!src||!n)return S_OK;
   for(UINT i=0;i<n;++i){
@@ -144,6 +489,102 @@ inline HRESULT pageables(UINT n,ID3D12Pageable* const*& src,std::vector<ID3D12Pa
   }
   if(!storage.empty())src=storage.data();
   return S_OK;
+}
+
+// Registro de query heaps creados por OneSDiagnosticDevice. D3D12Core graba
+// E_INVALIDARG en la lista cuando EndQuery/BeginQuery/ResolveQueryData recibe
+// un heap invalido (tipo/rango/nodo/device) y AUN ASI encola el comando al
+// UMD: Close devuelve 80070057 y el UMD puede tumbar el device (887a0020) al
+// ejecutar. Guardamos el desc real para filtrar esas llamadas antes del raw.
+struct QueryHeapInfo {
+  unsigned type=0xffffffffu, count=0, node_mask=0;
+  unsigned ts_mask=0;            // bits por D3D12_COMMAND_LIST_TYPE con timestamp OK
+  const void* creator=nullptr;   // OneSDiagnosticDevice* que creo el heap
+  ID3D12Device* native_device=nullptr;
+};
+inline std::mutex g_qh_mu;
+inline std::unordered_map<const void*,QueryHeapInfo> g_qh_map;
+inline std::atomic<unsigned> g_qh_seen{0};
+inline void query_heap_register(const void* heap,const D3D12_QUERY_HEAP_DESC* desc,
+                                const void* creator,ID3D12Device* native,unsigned ts_mask){
+  if(!heap||!desc)return;
+  {
+    std::lock_guard<std::mutex> lk(g_qh_mu);
+    QueryHeapInfo& e=g_qh_map[heap];
+    e.type=static_cast<unsigned>(desc->Type);e.count=desc->Count;
+    e.node_mask=desc->NodeMask;e.ts_mask=ts_mask;
+    e.creator=creator;e.native_device=native;
+  }
+  if(g_qh_seen.fetch_add(1)<32){
+    // Campos internos del heap nativo (validados por 0x227880: +d0 tipo,
+    // +d4 count, +d8 node, +dc/+e0 rango de query types, +e4 delta del contador).
+    const auto* hb=reinterpret_cast<const volatile unsigned char*>(heap);
+    auto f=[&](size_t o){return (unsigned)*reinterpret_cast<const volatile int*>(hb+o);};
+    char m[320];
+    snprintf(m,sizeof(m),"one-local: qh created #%u ptr=%p type=%u count=%u node=%u dev=%p hr=0 ts=%u raw d0=%x d4=%x d8=%x dc=%x e0=%x e4=%x",
+             g_qh_seen.load(),heap,static_cast<unsigned>(desc->Type),desc->Count,
+             desc->NodeMask,creator,ts_mask,f(0xd0),f(0xd4),f(0xd8),f(0xdc),f(0xe0),f(0xe4));
+    trt_core_log(m);
+  }
+}
+inline bool query_heap_lookup(const void* heap,QueryHeapInfo& out){
+  if(!heap)return false;
+  std::lock_guard<std::mutex> lk(g_qh_mu);
+  auto it=g_qh_map.find(heap);
+  if(it==g_qh_map.end())return false;
+  out=it->second;
+  return true;
+}
+inline bool query_heap_type_matches(unsigned heap_type,unsigned query_type){
+  switch(heap_type){
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+      return query_type==D3D12_QUERY_TYPE_OCCLUSION || query_type==D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
+      return query_type==D3D12_QUERY_TYPE_TIMESTAMP;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+      return query_type==D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
+      return query_type>=D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
+             query_type<=D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
+    case D3D12_QUERY_HEAP_TYPE_VIDEO_DECODE_STATISTICS:
+      return query_type==D3D12_QUERY_TYPE_VIDEO_DECODE_STATISTICS;
+    case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
+      return query_type==D3D12_QUERY_TYPE_TIMESTAMP;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+      return query_type==D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+    default:return false;
+  }
+}
+// op: 0 BeginQuery, 1 EndQuery, 2 ResolveQueryData.
+inline const char* query_validate(unsigned op,const QueryHeapInfo& info,unsigned qtype,
+                                  unsigned start,unsigned num,unsigned list_type,unsigned list_node){
+  if(!query_heap_type_matches(info.type,qtype))return "type_mismatch";
+  if(op==0 && qtype==D3D12_QUERY_TYPE_TIMESTAMP)return "begin_timestamp";
+  if(info.type==D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP && list_type!=D3D12_COMMAND_LIST_TYPE_COPY)
+    return "copy_heap_noncopy";
+  if(info.type==D3D12_QUERY_HEAP_TYPE_TIMESTAMP && list_type==D3D12_COMMAND_LIST_TYPE_COPY)
+    return "std_ts_copy_list";
+  // D3D12Core exige (list_node & heap_node) == list_node.
+  if((list_node & info.node_mask)!=list_node)return "node_mask";
+  if(op==2){
+    if(!num)return "num_zero";
+    if(start+num<start || start+num>info.count)return "range";
+  }else if(start>=info.count)return "index";
+  if(qtype==D3D12_QUERY_TYPE_TIMESTAMP && list_type<=D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+     !(info.ts_mask&(1u<<list_type)))return "ts_unsupported";
+  return nullptr;
+}
+inline void log_query_guard(const char* op,unsigned list_id,const void* heap,bool known,
+                            const QueryHeapInfo& info,unsigned qtype,unsigned qidx,unsigned qnum,
+                            unsigned list_type,const char* why){
+  static std::atomic<unsigned> n{0};
+  if(n.fetch_add(1,std::memory_order_relaxed)>=48)return;
+  char m[320];
+  snprintf(m,sizeof(m),
+    "one-local: QUERY-GUARD skip op=%s why=%s id=%u qh=%p known=%d htype=%u hcount=%u hnode=%u qt=%u qi=%u qn=%u ls=%u ts=%u",
+    op,why,list_id,heap,known?1:0,known?info.type:0xffffffffu,info.count,info.node_mask,
+    qtype,qidx,qnum,list_type,info.ts_mask);
+  trt_core_log(m);
 }
 
 template<class Derived,class Exposed,class Native>
@@ -285,11 +726,14 @@ class PipelineStore {
   }
 public:
   ~PipelineStore(){clear();}
-  void clear(){
+  unsigned clear_and_count(){
     std::array<Entry,4> released{};
     {std::lock_guard guard(lock_);released.swap(recent_);}
-    for(auto& e:released)if(e.state)e.state->Release();
+    unsigned n=0;
+    for(auto& e:released)if(e.state){e.state->Release();++n;}
+    return n;
   }
+  void clear(){clear_and_count();}
   template<class Desc,class Create>
   HRESULT create(ID3D12Device* owner,const Desc* description,
                  const D3D12_CACHED_PIPELINE_STATE& input,REFIID iid,void** out,Create native){
@@ -338,6 +782,15 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
   std::atomic<void*> last_state{nullptr};
   std::atomic<unsigned> last_reset_tid{0}, close_tid{0};
   std::atomic<unsigned> pso_ops{0}, draw_ops{0}, dispatch_ops{0};
+  // Query bookkeeping: D3D12Core Close rejects a list with an error recorded
+  // earlier (E_INVALIDARG) or an outstanding BeginQuery; keep the counters and
+  // last query args so a Close failure names the offending query call.
+  std::atomic<unsigned> q_begins{0}, q_ends{0}, last_q_type{0xffffffffu}, last_q_idx{0};
+  std::atomic<void*> last_q_heap{nullptr};
+  std::atomic<unsigned> q_skips{0};
+  std::atomic<long> raw_err_{0};
+  std::atomic<long> raw_last_{0};
+  unsigned list_type_=0, node_mask_=0;
   uint32_t cur_a=0, cur_b=0;
   const uint32_t id;
   struct OpRec { const char* name; unsigned tid; };
@@ -351,13 +804,82 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     else if(!strcmp(n,"SetPipelineState")||!strcmp(n,"ClearState")) pso_ops.fetch_add(1);
   }
   MinimumBinding minimum;
-  static HRESULT wrapBound(ID3D12Device* owner,REFIID iid,void** result,MinimumPairs& pairs,ID3D12PipelineState* initial){
+  static HRESULT wrapBound(ID3D12Device* owner,REFIID iid,void** result,MinimumPairs& pairs,ID3D12PipelineState* initial,UINT node_mask=0,D3D12_COMMAND_LIST_TYPE type=D3D12_COMMAND_LIST_TYPE_DIRECT){
     auto hr=wrap(owner,iid,result);
     if(SUCCEEDED(hr)){
       auto* list=static_cast<List*>(static_cast<ID3D12GraphicsCommandList10*>(*result));
       list->minimum.pairs=&pairs;list->minimum.bind(initial);
+      list->node_mask_=node_mask;list->list_type_=static_cast<unsigned>(type);
     }
     return hr;
+  }
+  // Layout real del command list de D3D12Core (D3D12Core.bin .396):
+  // raw_ = objeto + 0x110 (thunks 0x232dc0/0x232de0 restan 0x110 antes de
+  // Close/Reset/validadores). Sobre el objeto base: +0x128 tipo de lista,
+  // +0x12c node mask, +0x1a0 HRESULT (RecordError), +0x1a8 sentinel alloc,
+  // +0x1b0 contador de queries activas (BeginQuery suma, EndQuery resta),
+  // +0x1c0 mascara de query types soportados, +0x298 flags de estado,
+  // +0x2f8 render pass abierto. Solo lectura, diagnostico.
+  long core_f(size_t base_off) const {
+    return static_cast<long>(*reinterpret_cast<const volatile int*>(
+        reinterpret_cast<const volatile unsigned char*>(raw_)+base_off-0x110));
+  }
+  long long core_q(size_t base_off) const {
+    return *reinterpret_cast<const volatile long long*>(
+        reinterpret_cast<const volatile unsigned char*>(raw_)+base_off-0x110);
+  }
+  unsigned core_u8(size_t base_off) const {
+    return (unsigned)*(reinterpret_cast<const volatile unsigned char*>(raw_)+base_off-0x110);
+  }
+  void check_raw_error(const char* call){
+    if(!raw_)return;
+    const long e=core_f(0x1a0);
+    const long prev=raw_last_.exchange(e,std::memory_order_relaxed);
+    if(e!=prev && (e<0 || prev<0)){
+      static std::atomic<unsigned> chg2{0};
+      if(chg2.fetch_add(1,std::memory_order_relaxed)<600){
+        char m[256];
+        snprintf(m,sizeof(m),"one-local: RAW-CORE-CHG call=%s hr=%08lx prev=%08lx list=%u qcnt=%ld mask=%lx state=%lx tid=%u",
+                 call,(unsigned long)e,(unsigned long)prev,id,core_f(0x1b0),(unsigned long)core_f(0x1c0),
+                 (unsigned long)core_f(0x298),(unsigned)::GetCurrentThreadId());
+        trt_core_log(m);
+      }
+    }
+    if(e<0 && raw_err_.exchange(e)>=0){
+      char m[208];
+      snprintf(m,sizeof(m),"one-local: RAW-LIST-ERR call=%s hr=%08lx list=%u ptr=%p tid=%u",
+               call,(unsigned long)e,id,(void*)raw_,(unsigned)::GetCurrentThreadId());
+      trt_core_log(m);
+    }
+  }
+  // Ring de argumentos de las ultimas ops (se vuelca en close failure).
+  struct ArgRec { unsigned char kind; unsigned long long a,b,c,d; };
+  ArgRec args[8]{};
+  std::atomic<unsigned> arg_idx{0};
+  void argeq(unsigned char k,unsigned long long a,unsigned long long b=0,unsigned long long c=0,unsigned long long d=0){
+    unsigned i=arg_idx.fetch_add(1,std::memory_order_relaxed)&7u;
+    args[i]={k,a,b,c,d};
+  }
+  bool query_allowed(const char* op,unsigned kind,ID3D12QueryHeap* pQueryHeap,D3D12_QUERY_TYPE Type,UINT start,UINT num){
+    QueryHeapInfo info{};
+    const bool known=query_heap_lookup(pQueryHeap,info);
+    const char* why=nullptr;
+    if(!known)why="heap_unknown";
+    else if(info.creator!=(const void*)owner_)why="heap_device";
+    else why=query_validate(kind,info,(unsigned)Type,start,num,list_type_,node_mask_);
+    if(why){
+      q_skips.fetch_add(1);
+      log_query_guard(op,id,(const void*)pQueryHeap,known,info,(unsigned)Type,start,num,list_type_,why);
+      return false;
+    }
+    static std::atomic<unsigned> oklog{0};
+    if(oklog.fetch_add(1,std::memory_order_relaxed)<16){
+      char m[224];
+      snprintf(m,sizeof(m),"one-local: QUERY-OK op=%s id=%u qh=%p htype=%u hcount=%u qt=%u qi=%u qn=%u ls=%u ts=%u",
+               op,id,(void*)pQueryHeap,info.type,info.count,(unsigned)Type,start,num,list_type_,info.ts_mask);
+      trt_core_log(m);
+    }
+    return true;
   }
   List(ID3D12Device* d,ID3D12GraphicsCommandList* p):Child(d,p),id(::trt_one_s::g_list_id_gen.fetch_add(1)){++gpu.wrapped_list;}
   ~List(){for(auto& v:versions)if(auto* p=v.load())static_cast<IUnknown*>(p)->Release();}
@@ -391,33 +913,50 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     close_tid.store((unsigned)::GetCurrentThreadId());
     bool was_closed=closed.exchange(true);
     unsigned n=closes.fetch_add(1)+1;
+    check_raw_error("Close");
     auto hr=raw_->Close();
     if(FAILED(hr)){
       const unsigned removed=(unsigned)owner_->GetDeviceRemovedReason();
-      char b[1400];
+      char b[1600];
       int off=snprintf(b,sizeof(b),
-               "one-local: LIST-CLOSE FAIL hr=%08x ptr=%p type=%d was_closed=%u closes=%u resets=%u rejected=%d removed=%08x last_alloc=%p last_state=%p reset_tid=%u close_tid=%u ops=%u pso=%u draws=%u disp=%u hist=",
+               "one-local: LIST-CLOSE FAIL hr=%08x ptr=%p type=%d was_closed=%u closes=%u resets=%u rejected=%d removed=%08x id=%u last_alloc=%p last_state=%p reset_tid=%u close_tid=%u ops=%u pso=%u draws=%u disp=%u qb=%u qe=%u qs=%u qh=%p qt=%08x qi=%u hist=",
                (unsigned)hr,(void*)raw_,(int)raw_->GetType(),was_closed?1u:0u,n,
-               resets.load(),minimum.rejected?1:0,removed,
+               resets.load(),minimum.rejected?1:0,removed,id,
                last_alloc.load(),last_state.load(),last_reset_tid.load(),close_tid.load(),
-               op_total.load(),pso_ops.load(),draw_ops.load(),dispatch_ops.load());
-      unsigned total=op_total.load(); unsigned first=total>24?total-24:0;
-      for(unsigned i=first;i<total && off<(int)sizeof(b)-40;++i){
+               op_total.load(),pso_ops.load(),draw_ops.load(),dispatch_ops.load(),
+               q_begins.load(),q_ends.load(),q_skips.load(),last_q_heap.load(),last_q_type.load(),last_q_idx.load());
+      off+=snprintf(b+off,sizeof(b)-(off>0?off:0)," c_err=%08lx c_qcnt=%ld c_mask=%lx c_node=%x c_type=%d c_state=%lx c_rp=%u c_sent=%016llx",
+        (unsigned long)core_f(0x1a0),core_f(0x1b0),(unsigned long)core_f(0x1c0),
+        (unsigned)core_f(0x12c),(int)core_f(0x128),(unsigned long)core_f(0x298),
+        core_u8(0x2f8),(unsigned long long)core_q(0x1a8));
+      unsigned total=op_total.load(); unsigned first=total>16?total-16:0;
+      for(unsigned i=first;i<total && off<(int)sizeof(b)-48;++i){
         auto& e=hist[i&31];
         off+=snprintf(b+off,sizeof(b)-off," %s@%u",e.name?e.name:"?",e.tid);
       }
+      { unsigned ai=arg_idx.load(); unsigned an=ai>8?8:ai;
+        for(unsigned j=0;j<an && off<(int)sizeof(b)-110;++j){
+          auto& a=args[(ai-an+j)&7u];
+          off+=snprintf(b+off,sizeof(b)-off," ar%u=%u,%llx,%llx,%llx,%llx",j,(unsigned)a.kind,a.a,a.b,a.c,a.d);
+        } }
       trt_core_log(b);
     }
     return minimum.rejected && SUCCEEDED(hr)?E_NOTIMPL:hr;
   }
   HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) override {note("Reset");
     auto* state=unwrap(pInitialState);
+    if(auto* rw=lazy_pso_bind(state)){pInitialState=rw;state=unwrap(rw);}
+    else if(lazy_is_deferred(state)){pInitialState=nullptr;state=nullptr;}
+    argeq(1,(unsigned long long)(uintptr_t)pAllocator,(unsigned long long)(uintptr_t)state);
     auto hr=raw_->Reset(pAllocator,state);
-    if(SUCCEEDED(hr)){minimum.rejected=false;minimum.bind(state);closed=false;last_alloc.store(pAllocator);last_state.store(state);last_reset_tid.store((unsigned)::GetCurrentThreadId());resets.fetch_add(1);auto tg=pso_tag_lookup(state); if(!tg.first&&!tg.second)tg=pso_tag_lookup(pInitialState); cur_a=tg.first;cur_b=tg.second;pso_ring_record(1,tg.first,tg.second,(uint64_t)(uintptr_t)state,id);}
+    check_raw_error("Reset");
+    if(SUCCEEDED(hr)){arg_idx.store(1);args[0]={1,(unsigned long long)(uintptr_t)pAllocator,(unsigned long long)(uintptr_t)state,0,0};minimum.rejected=false;minimum.bind(state);closed=false;last_alloc.store(pAllocator);last_state.store(state);last_reset_tid.store((unsigned)::GetCurrentThreadId());resets.fetch_add(1);q_begins.store(0);q_ends.store(0);last_q_heap.store(nullptr);last_q_type.store(0xffffffffu);last_q_idx.store(0);raw_err_.store(0);auto tg=pso_tag_lookup(state); if(!tg.first&&!tg.second)tg=pso_tag_lookup(pInitialState); cur_a=tg.first;cur_b=tg.second;pso_ring_record(1,tg.first,tg.second,(uint64_t)(uintptr_t)state,id);}
     return hr;
   }
   void STDMETHODCALLTYPE ClearState(ID3D12PipelineState *pPipelineState) override {note("ClearState");
     auto* state=unwrap(pPipelineState);
+    if(auto* rw=lazy_pso_bind(state)){pPipelineState=rw;state=unwrap(rw);}
+    else if(lazy_is_deferred(state)){pPipelineState=nullptr;state=nullptr;}
     minimum.bind(state);
     auto tg=pso_tag_lookup(state); if(!tg.first&&!tg.second)tg=pso_tag_lookup(pPipelineState); cur_a=tg.first;cur_b=tg.second;pso_ring_record(5,tg.first,tg.second,(uint64_t)(uintptr_t)state,id);
     return raw_->ClearState(state);
@@ -438,7 +977,8 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     minimum.record(raw_,true,[&]{raw_->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);});
   }
   void STDMETHODCALLTYPE CopyBufferRegion(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 NumBytes) override {note("CopyBufferRegion");
-    return raw_->CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
+    raw_->CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
+    check_raw_error("CopyBufferRegion");
   }
   void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *pSrcBox) override {note("CopyTextureRegion");
     static std::atomic<unsigned> ctr_diag{0};
@@ -505,7 +1045,8 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
                     (pDst && pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) ? pDst->SubresourceIndex : 0u,
                     has_src && pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ? static_cast<uint64_t>(pSrc->PlacedFootprint.Offset) : 0ull,id);
     if(::trt_one_s::skip_ctr){static std::atomic<int> once_ctr{}; if(once_ctr.fetch_add(1)==0)trt_core_log("one-local: skip_ctr active"); return;}
-    return raw_->CopyTextureRegion(pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
+    raw_->CopyTextureRegion(pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
+    check_raw_error("CopyTextureRegion");
   }
   void STDMETHODCALLTYPE CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) override {note("CopyResource");
     return raw_->CopyResource(pDstResource, pSrcResource);
@@ -517,7 +1058,8 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     return raw_->ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
   }
   void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY PrimitiveTopology) override {note("IASetPrimitiveTopology");
-    return raw_->IASetPrimitiveTopology(PrimitiveTopology);
+    raw_->IASetPrimitiveTopology(PrimitiveTopology);
+    check_raw_error("IASetPrimitiveTopology");
   }
   void STDMETHODCALLTYPE RSSetViewports(UINT NumViewports, const D3D12_VIEWPORT *pViewports) override {note("RSSetViewports");
     return raw_->RSSetViewports(NumViewports, pViewports);
@@ -542,19 +1084,103 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
       return;
     }
     auto* state=unwrap(pPipelineState);
+    if(auto* rw=lazy_pso_bind(state)){pPipelineState=rw;state=unwrap(rw);}
+    else if(lazy_is_deferred(state)){
+      static std::atomic<unsigned> def_fail{0};
+      if(def_fail.fetch_add(1)<8)trt_core_log("one-local: deferred lazy PSO bind failed (kept previous state)");
+      return;
+    }
     minimum.bind(state);
     auto tg=pso_tag_lookup(state); if(!tg.first&&!tg.second)tg=pso_tag_lookup(pPipelineState); cur_a=tg.first;cur_b=tg.second;pso_ring_record(1,tg.first,tg.second,(uint64_t)(uintptr_t)state,id);
-    return raw_->SetPipelineState(state);
+    raw_->SetPipelineState(state);
+    check_raw_error("SetPipelineState");
   }
   void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override {note("ResourceBarrier");
-    return raw_->ResourceBarrier(NumBarriers, pBarriers);
+    // .399: con defer_place=1 los placed resources del juego se respaldan como
+    // committed (CreateCommittedResource en OneSHeap::virtual_committed). El
+    // validador de ALIASING de D3D12Core (0x240d50) rechaza con E_INVALIDARG
+    // cualquier barrier de aliasing que nombre un recurso committed (kind byte
+    // [res+0x1b0]==1) y deja el error grabado en la lista -> Close 80070057 ->
+    // device removed 887a0020. Un recurso committed tiene memoria propia (no
+    // aliasa), asi que el barrier de aliasing es un no-op seguro de descartar.
+    auto rkind=[](const void* r)->unsigned {
+      return r?(unsigned)*reinterpret_cast<const volatile unsigned char*>(
+          reinterpret_cast<const volatile unsigned char*>(r)+0x1b0):0u;
+    };
+    bool drop_alias=false;
+    for(UINT i=0;i<NumBarriers&&pBarriers;++i){
+      if(pBarriers[i].Type!=D3D12_RESOURCE_BARRIER_TYPE_ALIASING)continue;
+      if(rkind(pBarriers[i].Aliasing.pResourceBefore)==1u||rkind(pBarriers[i].Aliasing.pResourceAfter)==1u){drop_alias=true;break;}
+    }
+    { unsigned long long b0=0,c0=0,d0=0;
+      if(NumBarriers&&pBarriers){
+        b0=(unsigned)pBarriers[0].Type|((unsigned)pBarriers[0].Flags<<8);
+        if(pBarriers[0].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){
+          c0=(unsigned)pBarriers[0].Transition.StateBefore|((unsigned long long)(unsigned)pBarriers[0].Transition.StateAfter<<32);
+          d0=(uintptr_t)pBarriers[0].Transition.pResource;
+        } else if(pBarriers[0].Type==D3D12_RESOURCE_BARRIER_TYPE_UAV){
+          d0=(uintptr_t)pBarriers[0].UAV.pResource;
+        } else { d0=(uintptr_t)pBarriers[0].Aliasing.pResourceBefore; c0=(uintptr_t)pBarriers[0].Aliasing.pResourceAfter; }
+      }
+      argeq(3,NumBarriers,b0,c0,d0); }
+    const long pre=raw_?core_f(0x1a0):0;
+    if(!drop_alias){
+      raw_->ResourceBarrier(NumBarriers, pBarriers);
+    } else {
+      static std::atomic<unsigned> alias_log{0};
+      D3D12_RESOURCE_BARRIER stack_buf[64];
+      std::vector<D3D12_RESOURCE_BARRIER> heap_buf;
+      D3D12_RESOURCE_BARRIER* dst=stack_buf;
+      if(NumBarriers>64){heap_buf.resize(NumBarriers);dst=heap_buf.data();}
+      UINT kept=0;
+      for(UINT i=0;i<NumBarriers&&pBarriers;++i){
+        const auto& br=pBarriers[i];
+        if(br.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
+           (rkind(br.Aliasing.pResourceBefore)==1u||rkind(br.Aliasing.pResourceAfter)==1u))continue;
+        dst[kept++]=br;
+      }
+      if(alias_log.fetch_add(1,std::memory_order_relaxed)<8){
+        char m[192];
+        snprintf(m,sizeof(m),"one-local: RB-ALIAS-DROP list=%u n=%u kept=%u tid=%u",id,NumBarriers,kept,(unsigned)::GetCurrentThreadId());
+        trt_core_log(m);
+      }
+      if(kept)raw_->ResourceBarrier(kept,dst);
+    }
+    check_raw_error("ResourceBarrier");
+    if(raw_ && pre>=0 && core_f(0x1a0)<0){
+      static std::atomic<unsigned> rb_diag{0};
+      if(rb_diag.fetch_add(1,std::memory_order_relaxed)<32){
+        char b[900]; int o=snprintf(b,sizeof(b),"one-local: RB-ERR list=%u n=%u node=%x ls=%d",
+          id,NumBarriers,(unsigned)core_f(0x12c),(int)core_f(0x128));
+        for(UINT k=0;k<NumBarriers&&k<6&&o<(int)sizeof(b)-220;++k){
+          const auto& br=pBarriers[k];
+          if(br.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){
+            auto* r=br.Transition.pResource;
+            unsigned f0=0,f1=0,f2=0;
+            if(r){const volatile unsigned* w=(const volatile unsigned*)r; f0=w[0xf0/4];f1=w[0xfc/4];f2=w[0x100/4];}
+            o+=snprintf(b+o,sizeof(b)-o," [T f=%u sub=%x sb=%x sa=%x r=%p f0=%08x f1=%08x f2=%08x]",
+              (unsigned)br.Flags,br.Transition.Subresource,(unsigned)br.Transition.StateBefore,(unsigned)br.Transition.StateAfter,(void*)r,f0,f1,f2);
+          } else if(br.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){
+            o+=snprintf(b+o,sizeof(b)-o," [A f=%u b=%p a=%p]",(unsigned)br.Flags,(void*)br.Aliasing.pResourceBefore,(void*)br.Aliasing.pResourceAfter);
+          } else {
+            o+=snprintf(b+o,sizeof(b)-o," [U t=%u f=%u r=%p]",(unsigned)br.Type,(unsigned)br.Flags,(void*)br.UAV.pResource);
+          }
+        }
+        trt_core_log(b);
+      }
+    }
   }
   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *pCommandList) override {note("ExecuteBundle");
     raw_->ExecuteBundle(unwrap(pCommandList));
     if(pCommandList && unwrap(pCommandList)!=pCommandList){auto* b=static_cast<List*>(pCommandList);if(b->minimum.low)minimum.bind(b->minimum.low);}
   }
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT NumDescriptorHeaps, ID3D12DescriptorHeap *const *ppDescriptorHeaps) override {note("SetDescriptorHeaps");
-    return raw_->SetDescriptorHeaps(NumDescriptorHeaps, ppDescriptorHeaps);
+    argeq(2,NumDescriptorHeaps,
+      (unsigned long long)(uintptr_t)(NumDescriptorHeaps>0&&ppDescriptorHeaps?ppDescriptorHeaps[0]:nullptr),
+      (unsigned long long)(uintptr_t)(NumDescriptorHeaps>1&&ppDescriptorHeaps?ppDescriptorHeaps[1]:nullptr),
+      (unsigned long long)(uintptr_t)ppDescriptorHeaps);
+    raw_->SetDescriptorHeaps(NumDescriptorHeaps, ppDescriptorHeaps);
+    check_raw_error("SetDescriptorHeaps");
   }
   void STDMETHODCALLTYPE SetComputeRootSignature(ID3D12RootSignature *pRootSignature) override {note("SetComputeRootSignature");
     return raw_->SetComputeRootSignature(pRootSignature);
@@ -608,31 +1234,64 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     return raw_->SOSetTargets(StartSlot, NumViews, pViews);
   }
   void STDMETHODCALLTYPE OMSetRenderTargets(UINT NumRenderTargetDescriptors, const D3D12_CPU_DESCRIPTOR_HANDLE *pRenderTargetDescriptors, BOOL RTsSingleHandleToDescriptorRange, const D3D12_CPU_DESCRIPTOR_HANDLE *pDepthStencilDescriptor) override {note("OMSetRenderTargets");
-    return raw_->OMSetRenderTargets(NumRenderTargetDescriptors, pRenderTargetDescriptors, RTsSingleHandleToDescriptorRange, pDepthStencilDescriptor);
+    argeq(4,NumRenderTargetDescriptors,
+      (unsigned long long)(uintptr_t)(NumRenderTargetDescriptors&&pRenderTargetDescriptors?pRenderTargetDescriptors[0].ptr:0),
+      (unsigned long long)RTsSingleHandleToDescriptorRange,
+      (unsigned long long)(uintptr_t)(pDepthStencilDescriptor?pDepthStencilDescriptor->ptr:0));
+    raw_->OMSetRenderTargets(NumRenderTargetDescriptors, pRenderTargetDescriptors, RTsSingleHandleToDescriptorRange, pDepthStencilDescriptor);
+    check_raw_error("OMSetRenderTargets");
   }
   void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, D3D12_CLEAR_FLAGS ClearFlags, FLOAT Depth, UINT8 Stencil, UINT NumRects, const D3D12_RECT *pRects) override {note("ClearDepthStencilView");
-    return raw_->ClearDepthStencilView(DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
+    argeq(5,(unsigned long long)DepthStencilView.ptr,(unsigned long long)ClearFlags,(unsigned long long)NumRects,0);
+    raw_->ClearDepthStencilView(DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
+    check_raw_error("ClearDepthStencilView");
   }
   void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const FLOAT ColorRGBA[ 4 ], UINT NumRects, const D3D12_RECT *pRects) override {note("ClearRenderTargetView");
-    return raw_->ClearRenderTargetView(RenderTargetView, ColorRGBA, NumRects, pRects);
+    argeq(6,(unsigned long long)RenderTargetView.ptr,(unsigned long long)NumRects,0,0);
+    raw_->ClearRenderTargetView(RenderTargetView, ColorRGBA, NumRects, pRects);
+    check_raw_error("ClearRenderTargetView");
   }
   void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource *pResource, const UINT Values[ 4 ], UINT NumRects, const D3D12_RECT *pRects) override {note("ClearUnorderedAccessViewUint");
-    return raw_->ClearUnorderedAccessViewUint(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    argeq(7,(unsigned long long)ViewGPUHandleInCurrentHeap.ptr,(unsigned long long)ViewCPUHandle.ptr,(unsigned long long)(uintptr_t)pResource,(unsigned long long)NumRects);
+    raw_->ClearUnorderedAccessViewUint(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    check_raw_error("ClearUnorderedAccessViewUint");
   }
   void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource *pResource, const FLOAT Values[ 4 ], UINT NumRects, const D3D12_RECT *pRects) override {note("ClearUnorderedAccessViewFloat");
-    return raw_->ClearUnorderedAccessViewFloat(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    argeq(8,(unsigned long long)ViewGPUHandleInCurrentHeap.ptr,(unsigned long long)ViewCPUHandle.ptr,(unsigned long long)(uintptr_t)pResource,(unsigned long long)NumRects);
+    raw_->ClearUnorderedAccessViewFloat(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    check_raw_error("ClearUnorderedAccessViewFloat");
   }
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) override {note("DiscardResource");
-    return raw_->DiscardResource(pResource, pRegion);
+    if(pRegion) argeq(9,(unsigned long long)(uintptr_t)pResource,(unsigned long long)(uintptr_t)pRegion,
+      (unsigned long long)pRegion->FirstSubresource|((unsigned long long)pRegion->NumSubresources<<32),
+      (unsigned long long)pRegion->NumRects);
+    else argeq(9,(unsigned long long)(uintptr_t)pResource,0,0,0);
+    raw_->DiscardResource(pResource, pRegion);
+    check_raw_error("DiscardResource");
   }
+  // D3D12Core guarda el primer error en la lista y Close() lo devuelve; aun
+  // asi encola el comando invalido al UMD (de ahi el 887a0020 posterior). La
+  // guarda valida el heap registrado (tipo/rango/nodo/device) y no envia al
+  // driver las queries timestamp (ts_mask=0) ni ninguna que D3D12Core vaya a
+  // rechazar. Las demas query types pasan intactas.
   void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index) override {note("BeginQuery");
-    return raw_->BeginQuery(pQueryHeap, Type, Index);
+    q_begins.fetch_add(1);
+    last_q_heap.store(pQueryHeap);last_q_type.store((unsigned)Type);last_q_idx.store(Index);
+    if(!query_allowed("BeginQuery",0,pQueryHeap,Type,Index,1))return;
+    raw_->BeginQuery(pQueryHeap, Type, Index);
+    check_raw_error("BeginQuery");
   }
   void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index) override {note("EndQuery");
-    return raw_->EndQuery(pQueryHeap, Type, Index);
+    q_ends.fetch_add(1);
+    last_q_heap.store(pQueryHeap);last_q_type.store((unsigned)Type);last_q_idx.store(Index);
+    if(!query_allowed("EndQuery",1,pQueryHeap,Type,Index,1))return;
+    raw_->EndQuery(pQueryHeap, Type, Index);
+    check_raw_error("EndQuery");
   }
   void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, ID3D12Resource *pDestinationBuffer, UINT64 AlignedDestinationBufferOffset) override {note("ResolveQueryData");
-    return raw_->ResolveQueryData(pQueryHeap, Type, StartIndex, NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset);
+    if(!query_allowed("ResolveQueryData",2,pQueryHeap,Type,StartIndex,NumQueries))return;
+    raw_->ResolveQueryData(pQueryHeap, Type, StartIndex, NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset);
+    check_raw_error("ResolveQueryData");
   }
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Operation) override {note("SetPredication");
     return raw_->SetPredication(pBuffer, AlignedBufferOffset, Operation);
