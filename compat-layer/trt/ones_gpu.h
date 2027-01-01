@@ -52,7 +52,10 @@ DisplayPath describe_soc(D* d,bool enabled,bool local,bool cpu) {
  F(missing_stage) F(missing_sm) F(missing_size) F(missing_count) \
  F(message_mask) F(reason) F(probe_device_hr) F(probe_sm) F(control_pass) F(control_hr) \
  F(translation_count) F(translation_pass) F(translation_hr) F(vertex_count) F(vertex_pass) \
- F(vertex_index) F(vertex_step) F(vertex_hr) F(probe_time_ms) F(probe_removed) F(probe_finished)
+ F(vertex_index) F(vertex_step) F(vertex_hr) F(probe_time_ms) F(probe_removed) F(probe_finished) \
+ F(audit_pso_live) F(audit_pso_lazy) F(audit_pso_stub) F(audit_pso_stub_real) F(audit_pso_ph) \
+ F(audit_pso_real) F(audit_pso_fail) F(audit_pso_evict) F(audit_comm_live) F(audit_comm_mib) \
+ F(audit_comm_waste_mib) F(audit_comm_cands) F(audit_comm_drops) F(audit_comm_freed_mib)
 struct GpuStats {
   using Cell=std::atomic<uint32_t>;
   static_assert(Cell::is_always_lock_free);

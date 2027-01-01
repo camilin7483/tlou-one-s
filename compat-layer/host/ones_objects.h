@@ -3,13 +3,16 @@
 // application gets COM objects, the real driver gets only native interfaces.
 // An individual cached pipeline is a recipe receipt, not driver code.
 #include "ones_index.h"
+#include "ones_heap.h"
 #include "ones_minimum.h"
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <new>
 #include <thread>
@@ -137,6 +140,355 @@ template<class T> T* unwrap(T* ptr){
   auto i=r.entries.find(ptr);
   return i==r.entries.end()?ptr:static_cast<T*>(i->second);
 }
+
+// ===== .560 H2/H3: wrapper de recursos committed (defer_place=1) =====
+// El guest recibe este wrapper en vez del ID3D12Resource nativo. El host
+// conserva el puntero real en un Core compartido (para el endpoint de otro
+// hilo) y el guest siempre ve la desc original. H2 (prueba de humo): el
+// endpoint sustituye el backing nativo por un dummy 1x1 del mismo formato;
+// H3: el histograma de CommHist cuenta vivos por clase y desperdicio.
+inline constexpr unsigned long long kCommDummyBytes = 65536ull;
+inline constexpr unsigned gCommMinMb = 8;
+inline constexpr unsigned gCommMinDim = 256;
+
+struct CommCore {
+  std::mutex mu;
+  ID3D12Resource* real = nullptr;
+  void* wrapper = nullptr;
+  ID3D12Device9* dev = nullptr;
+  IUnknown* owner_dev = nullptr;
+  D3D12_RESOURCE_DESC desc{};
+  unsigned long long alloc = 0, waste = 0;
+  int cls = 0;
+  unsigned long long born_ms = 0;
+  std::atomic<unsigned long long> touch{0};
+  bool candidate = false, dropped = false;
+  void* slab = nullptr;
+  unsigned long long slab_off = 0, slab_len = 0;
+};
+inline std::mutex g_comm_mu;
+inline std::vector<std::weak_ptr<CommCore>> g_comm_cands;
+inline std::unordered_map<const void*, std::weak_ptr<CommCore>> g_comm_touch_map;
+inline std::atomic<unsigned> g_comm_destroyed{0};
+inline std::atomic<unsigned long long> g_comm_mark_ms{0};
+inline std::atomic<unsigned> g_comm_dropped{0};
+inline std::atomic<unsigned long long> g_comm_freed_bytes{0};
+
+class CommResource final : public ID3D12Resource2 {
+  std::atomic<ULONG> refs_{1};
+  std::shared_ptr<CommCore> core_;
+  ID3D12Resource* acquire_real() {
+    std::lock_guard<std::mutex> lk(core_->mu);
+    if (core_->real) core_->real->AddRef();
+    return core_->real;
+  }
+ public:
+  CommResource(void* owner_dev, ID3D12Device9* dev, ID3D12Resource* raw,
+               const D3D12_RESOURCE_DESC& desc, unsigned long long alloc,
+               unsigned long long logical, bool default_heap,
+               void* slab = nullptr, unsigned long long slab_off = 0,
+               unsigned long long slab_len = 0)
+      : core_(std::make_shared<CommCore>()) {
+    core_->real = raw;
+    core_->slab = slab;
+    core_->slab_off = slab_off;
+    core_->slab_len = slab_len;
+    core_->wrapper = this;
+    core_->dev = dev;
+    core_->owner_dev = static_cast<IUnknown*>(owner_dev);
+    if (core_->owner_dev) core_->owner_dev->AddRef();
+    core_->desc = desc;
+    core_->alloc = alloc;
+    core_->waste = alloc > logical ? alloc - logical : 0;
+    core_->cls = trt_one_s::comm_class(alloc);
+    core_->born_ms = GetTickCount64();
+    core_->touch.store(core_->born_ms, std::memory_order_relaxed);
+    // .560: todos los committed DEFAULT 2D (>=64 KiB) son candidatos; el
+    // endpoint elige los N mayores con min_mb (no existe ningun committed
+    // resource >=8 MiB en el dataset real: max ~4 MiB).
+    // .570: los recursos de slab H3 tambien son candidatos (sin importar
+    // tamano): dropearlos libera el bloque y permite destruir el heap de 4 MiB
+    // cuando el slab queda vacio (reclamo de slab_mb).
+    const bool tex2d_default = default_heap && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                               desc.SampleDesc.Count <= 1;
+    core_->candidate = tex2d_default &&
+                       ((slab != nullptr) ||
+                        (alloc >= 65536ull && desc.Width >= 16 && desc.Height >= 16));
+    trt_one_s::CommHist::add(core_->cls, core_->alloc, core_->waste);
+    Registry::attach(this, raw);
+    std::lock_guard<std::mutex> lk(g_comm_mu);
+    g_comm_touch_map[this] = core_;
+    if (core_->candidate) g_comm_cands.push_back(core_);
+  }
+  ~CommResource() {
+    {
+      std::lock_guard<std::mutex> lk(g_comm_mu);
+      g_comm_touch_map.erase(this);
+    }
+    Registry::detach(this);
+    ID3D12Resource* r = nullptr;
+    void* slab = nullptr;
+    unsigned long long slab_off = 0, slab_len = 0;
+    int cls = 0;
+    unsigned long long alloc = 0, waste = 0;
+    {
+      std::lock_guard<std::mutex> lk(core_->mu);
+      r = core_->real;
+      core_->real = nullptr;
+      core_->wrapper = nullptr;
+      slab = core_->slab;
+      slab_off = core_->slab_off;
+      slab_len = core_->slab_len;
+      core_->slab = nullptr;
+      cls = core_->cls;
+      alloc = core_->alloc;
+      waste = core_->waste;
+    }
+    if (r) r->Release();
+    if (slab) trt_one_s::comm_slab_free(slab, slab_off, slab_len);
+    trt_one_s::CommHist::sub(cls, alloc, waste);
+    g_comm_destroyed.fetch_add(1, std::memory_order_relaxed);
+    if (core_->owner_dev) core_->owner_dev->Release();
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+    if (!out) return E_POINTER;
+    if (id == __uuidof(IUnknown) || id == __uuidof(ID3D12Object) ||
+        id == __uuidof(ID3D12DeviceChild) || id == __uuidof(ID3D12Pageable) ||
+        id == __uuidof(ID3D12Resource) || id == __uuidof(ID3D12Resource1) ||
+        id == __uuidof(ID3D12Resource2)) {
+      AddRef();
+      *out = static_cast<ID3D12Resource2*>(this);
+      return S_OK;
+    }
+    *out = nullptr;
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_NOINTERFACE;
+    HRESULT hr = r->QueryInterface(id, out);
+    r->Release();
+    return hr;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG n = --refs_;
+    if (!n) delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID k, UINT* size, void* p) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->GetPrivateData(k, size, p);
+    r->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID k, UINT size, const void* p) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->SetPrivateData(k, size, p);
+    r->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID k, const IUnknown* p) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->SetPrivateDataInterface(k, p);
+    r->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->SetName(name);
+    r->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID id, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (core_->owner_dev) return core_->owner_dev->QueryInterface(id, out);
+    return E_NOINTERFACE;
+  }
+  HRESULT STDMETHODCALLTYPE Map(UINT sub, const D3D12_RANGE* rd, void** data) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->Map(sub, rd, data);
+    r->Release();
+    return hr;
+  }
+  void STDMETHODCALLTYPE Unmap(UINT sub, const D3D12_RANGE* wr) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return;
+    r->Unmap(sub, wr);
+    r->Release();
+  }
+  D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { return core_->desc; }
+  D3D12_RESOURCE_DESC1 STDMETHODCALLTYPE GetDesc1() override {
+    D3D12_RESOURCE_DESC1 d1{};
+    d1.Dimension = core_->desc.Dimension;
+    d1.Width = core_->desc.Width;
+    d1.Height = core_->desc.Height;
+    d1.DepthOrArraySize = core_->desc.DepthOrArraySize;
+    d1.MipLevels = core_->desc.MipLevels;
+    d1.Format = core_->desc.Format;
+    d1.SampleDesc = core_->desc.SampleDesc;
+    d1.Layout = core_->desc.Layout;
+    d1.Flags = core_->desc.Flags;
+    return d1;
+  }
+  D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return 0;
+    auto a = r->GetGPUVirtualAddress();
+    r->Release();
+    return a;
+  }
+  HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT dst, const D3D12_BOX* box, const void* src,
+                                               UINT row_pitch, UINT depth_pitch) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->WriteToSubresource(dst, box, src, row_pitch, depth_pitch);
+    r->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE ReadFromSubresource(void* dst, UINT row_pitch, UINT depth_pitch,
+                                                UINT src, const D3D12_BOX* box) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->ReadFromSubresource(dst, row_pitch, depth_pitch, src, box);
+    r->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES* props,
+                                              D3D12_HEAP_FLAGS* flags) override {
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    HRESULT hr = r->GetHeapProperties(props, flags);
+    r->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE GetProtectedResourceSession(REFIID id, void** out) override {
+    if (out) *out = nullptr;
+    ID3D12Resource* r = acquire_real();
+    if (!r) return E_FAIL;
+    ID3D12Resource1* r1 = nullptr;
+    HRESULT hr = r->QueryInterface(IID_PPV_ARGS(&r1));
+    if (SUCCEEDED(hr) && r1) hr = r1->GetProtectedResourceSession(id, out);
+    if (r1) r1->Release();
+    r->Release();
+    return hr;
+  }
+};
+
+// .570: dummy compartido por formato. Un solo CreateCommittedResource 1x1/4x4
+// por formato (cache con ref base); cada recurso dropeado toma una ref via
+// AddRef. Antes cada drop creaba su propio dummy de 64 KiB (+ overhead UMD):
+// ~90 MiB para 1476 drops y hasta 256 creates por pasada del auto-drop.
+inline std::mutex g_dummy_mu;
+inline std::unordered_map<unsigned, ID3D12Resource*> g_dummy_cache;
+inline ID3D12Resource* comm_shared_dummy(ID3D12Device9* dev, DXGI_FORMAT fmt) {
+  const unsigned key = static_cast<unsigned>(fmt);
+  std::lock_guard<std::mutex> lk(g_dummy_mu);
+  auto it = g_dummy_cache.find(key);
+  if (it != g_dummy_cache.end()) {
+    it->second->AddRef();
+    return it->second;
+  }
+  D3D12_RESOURCE_DESC d2{};
+  d2.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d2.Width = 1;
+  d2.Height = 1;
+  d2.DepthOrArraySize = 1;
+  d2.MipLevels = 1;
+  d2.Format = fmt;
+  d2.SampleDesc.Count = 1;
+  d2.SampleDesc.Quality = 0;
+  d2.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  d2.Flags = D3D12_RESOURCE_FLAG_NONE;
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+  hp.CreationNodeMask = 1;
+  hp.VisibleNodeMask = 1;
+  ID3D12Resource* dummy = nullptr;
+  HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d2,
+                                            D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                            IID_PPV_ARGS(&dummy));
+  if (FAILED(hr) || !dummy) {
+    // .563: algunos formatos (BC6H/BC7) parecen rechazar 1x1; probar 4x4.
+    d2.Width = 4;
+    d2.Height = 4;
+    hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d2,
+                                      D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                      IID_PPV_ARGS(&dummy));
+    if (FAILED(hr) || !dummy) {
+      static std::atomic<unsigned> fl{0};
+      if (fl.fetch_add(1) < 16) {
+        char m[208];
+        snprintf(m, sizeof(m), "one-local: DROP-GPU dummy fail fmt=%u w=%llu h=%llu hr=%08lx",
+                 (unsigned)fmt, (unsigned long long)(d2.Width), (unsigned long long)(d2.Height),
+                 (unsigned long)hr);
+        trt_core_log(m);
+      }
+      return nullptr;
+    }
+  }
+  g_dummy_cache[key] = dummy;  // ref base de la cache (vive lo que viva el device)
+  dummy->AddRef();             // ref del wrapper que dropea
+  return dummy;
+}
+
+// Sustituye el backing real por un dummy 1x1 compartido del mismo formato.
+// Devuelve false si el recurso ya fue dropped o no hay device.
+inline bool comm_swap_dummy(const std::shared_ptr<CommCore>& c,
+                            unsigned long long* freed_out = nullptr) {
+  if (!c) return false;
+  ID3D12Resource* old = nullptr;
+  void* slab = nullptr;
+  unsigned long long slab_off = 0, slab_len = 0;
+  {
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (c->dropped || !c->real || !c->dev) return false;
+    ID3D12Resource* dummy = comm_shared_dummy(c->dev, c->desc.Format);
+    if (!dummy) return false;
+    old = c->real;
+    slab = c->slab;
+    slab_off = c->slab_off; slab_len = c->slab_len;
+    c->real = dummy;
+    c->slab = nullptr;
+    c->dropped = true;
+    if (freed_out) *freed_out = c->alloc;  // dummy compartido: coste por recurso = 0
+    trt_one_s::CommHist::sub(c->cls, c->alloc, c->waste);
+    c->cls = trt_one_s::comm_class(0);
+    c->alloc = 0;
+    c->waste = 0;
+    trt_one_s::CommHist::add(c->cls, 0, 0);
+    void* w = c->wrapper;
+    if (w) {
+      auto& reg = Registry::instance();
+      std::lock_guard<std::mutex> g(reg.lock);
+      auto it = reg.entries.find(w);
+      if (it != reg.entries.end()) it->second = dummy;
+    }
+  }
+  if (old) old->Release();
+  if (slab) trt_one_s::comm_slab_free(slab, slab_off, slab_len);
+  return true;
+}
+
+// Marca de uso reciente: las llamadas del host que reciben un wrapper (por
+// p.ej. ResourceBarrier/Create*View) tocan el Core; el endpoint H2 no toca
+// recursos tocados en los ultimos segundos.
+inline void comm_touch(const void* p) {
+  if (!p) return;
+  std::lock_guard<std::mutex> lk(g_comm_mu);
+  auto it = g_comm_touch_map.find(p);
+  if (it == g_comm_touch_map.end()) return;
+  if (auto c = it->second.lock()) c->touch.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
+inline ID3D12Resource* res_unwrap(ID3D12Resource* p) {
+  if (!p) return nullptr;
+  comm_touch(p);
+  return unwrap(p);
+}
 // Lazy native PSO. La biblioteca "Building Shaders" del juego pide decenas de
 // miles de Create*PipelineState con DXIL nativo; newbe está serializado en el
 // driver (~2.6 s medio) y la carga tardaría horas. Se devuelve enseguida un PSO
@@ -176,6 +528,10 @@ struct LazyPso {
   uint32_t pad2=0;
   uint8_t host_only=0;             // 1 = DeferredPipeline propio (sin objeto nativo)
   std::atomic<void*> real{nullptr};  // wrapper del PSO real (ref retenido)
+  // .560 H1-2: censo/eviction. Ultimo bind (SetPipelineState/Reset/ClearState)
+  // y contador de binds; el endpoint PSO-FREE solo suelta reales frios.
+  std::atomic<uint64_t> last_bind_ms{0};
+  std::atomic<uint32_t> binds{0};
 };
 static_assert(sizeof(LazyPso)<=96,"LazyPso debe seguir compacto");
 inline std::mutex g_lazy_mu;
@@ -187,8 +543,10 @@ inline std::vector<D3D12_INPUT_ELEMENT_DESC> g_lazy_il;
 inline std::unordered_map<uint32_t,std::vector<std::pair<uint32_t,uint32_t>>> g_lazy_il_ix;
 inline std::atomic<uint64_t> g_lazy_bytes{0};
 inline std::atomic<uint32_t> g_lazy_count{0};
+inline std::atomic<unsigned> g_pso_live{0};  // .560: wrappers Pipeline vivos
 inline std::atomic<const void*> g_lazy_fast_raw[4096]{};
 inline std::atomic<const void*> g_lazy_fast_real[4096]{};
+inline std::atomic<void*> g_lazy_fast_rec[4096]{};  // .560: rec para last_bind
 using LazyCompileHook=void*(*)(void*,LazyPso&);
 inline LazyCompileHook g_lazy_hook=nullptr;
 inline void* g_lazy_ctx=nullptr;
@@ -338,6 +696,10 @@ inline ID3D12PipelineState* lazy_pso_bind(ID3D12PipelineState* raw){
   if(g_lazy_count.load(std::memory_order_acquire)==0)return nullptr;
   const size_t h=(reinterpret_cast<uintptr_t>(raw)>>4)%4096;
   if(g_lazy_fast_raw[h].load(std::memory_order_acquire)==raw){
+    if(auto* frec=static_cast<LazyPso*>(g_lazy_fast_rec[h].load(std::memory_order_acquire))){
+      frec->last_bind_ms.store(GetTickCount64(),std::memory_order_relaxed);
+      frec->binds.fetch_add(1,std::memory_order_relaxed);
+    }
     auto* r=static_cast<ID3D12PipelineState*>(const_cast<void*>(g_lazy_fast_real[h].load(std::memory_order_acquire)));
     if(r)return r;
   }
@@ -345,12 +707,15 @@ inline ID3D12PipelineState* lazy_pso_bind(ID3D12PipelineState* raw){
   {
     std::lock_guard<std::mutex> lk(g_lazy_mu);
     auto it=g_lazy_map.find(raw);
-    if(it==g_lazy_map.end())return nullptr;
-    rec=it->second;
+    if(it!=g_lazy_map.end())rec=it->second;
   }
+  if(!rec)return nullptr;
+  rec->last_bind_ms.store(GetTickCount64(),std::memory_order_relaxed);
+  rec->binds.fetch_add(1,std::memory_order_relaxed);
   void* r=rec->real.load(std::memory_order_acquire);
   if(r){
     g_lazy_fast_raw[h].store(raw,std::memory_order_release);
+    g_lazy_fast_rec[h].store(rec,std::memory_order_release);
     g_lazy_fast_real[h].store(r,std::memory_order_release);
     return static_cast<ID3D12PipelineState*>(r);
   }
@@ -361,6 +726,7 @@ inline ID3D12PipelineState* lazy_pso_bind(ID3D12PipelineState* raw){
     r=rec->real.load(std::memory_order_acquire);
     if(!r)return nullptr;
     g_lazy_fast_raw[h].store(raw,std::memory_order_release);
+    g_lazy_fast_rec[h].store(rec,std::memory_order_release);
     g_lazy_fast_real[h].store(r,std::memory_order_release);
     return static_cast<ID3D12PipelineState*>(r);
   }
@@ -370,6 +736,7 @@ inline ID3D12PipelineState* lazy_pso_bind(ID3D12PipelineState* raw){
     rec->real.store(rr,std::memory_order_release);
     rec->state.store(2,std::memory_order_release);
     g_lazy_fast_raw[h].store(raw,std::memory_order_release);
+    g_lazy_fast_rec[h].store(rec,std::memory_order_release);
     g_lazy_fast_real[h].store(rr,std::memory_order_release);
     return static_cast<ID3D12PipelineState*>(rr);
   }
@@ -406,6 +773,7 @@ inline void lazy_pso_drop(const void* raw){
   if(g_lazy_fast_raw[h].load(std::memory_order_acquire)==raw){
     g_lazy_fast_raw[h].store(nullptr,std::memory_order_release);
     g_lazy_fast_real[h].store(nullptr,std::memory_order_release);
+    g_lazy_fast_rec[h].store(nullptr,std::memory_order_release);
   }
 }
 // .554: cobra los registros huerfanos (placeholder ya destruido por el guest).
@@ -425,6 +793,72 @@ inline void lazy_reap_orphans(unsigned& freed_recs,unsigned& freed_real){
   }
   g_lazy_orphans.resize(keep);
   trt_one_s::gpu.lazy_pso_count=g_lazy_count.load(std::memory_order_relaxed);
+}
+// .560 H1-2: censo de PSOs vivos por clase y liberacion de PSOs reales
+// frios (prueba de humo, bajo demanda). El wrapper que el guest posee no se
+// toca: solo se suelta la ref del PSO real compilado en el bind; el proximo
+// bind lo recompila por el camino lazy existente.
+struct PsoCensus {
+  unsigned lazy_total=0, lazy_host_only=0, lazy_host_only_real=0,
+           lazy_placeholder=0, lazy_placeholder_real=0, lazy_compiled=0,
+           lazy_failed=0, lazy_pending=0, lazy_binding=0, lazy_evictable=0,
+           pipeline_live=0;
+};
+inline PsoCensus pso_census(unsigned ttl_s=60){
+  PsoCensus c;
+  const uint64_t now=GetTickCount64();
+  std::lock_guard<std::mutex> lk(g_lazy_mu);
+  for(auto& kv:g_lazy_map){
+    LazyPso* r=kv.second;
+    if(!r)continue;
+    ++c.lazy_total;
+    void* real=r->real.load(std::memory_order_relaxed);
+    const uint8_t st=r->state.load(std::memory_order_relaxed);
+    if(r->host_only){++c.lazy_host_only;if(real)++c.lazy_host_only_real;}
+    else{++c.lazy_placeholder;if(real)++c.lazy_placeholder_real;}
+    if(real){
+      ++c.lazy_compiled;
+      const uint64_t lb=r->last_bind_ms.load(std::memory_order_relaxed);
+      if(!lb || (now>lb && now-lb>(uint64_t)ttl_s*1000ull))++c.lazy_evictable;
+    }
+    if(st==3)++c.lazy_failed;
+    else if(st==0)++c.lazy_pending;
+    else if(st==1)++c.lazy_binding;
+  }
+  c.pipeline_live=g_pso_live.load(std::memory_order_relaxed);
+  return c;
+}
+// Suelta los reales con last_bind mas viejo que ttl_s (o nunca bindeados).
+// Solo se llama desde el endpoint manual; la proteccion de CLs en vuelo es
+// el TTL (un PSO referenciado por un CL reciente se bindea a menudo).
+inline unsigned pso_free_cold(unsigned ttl_s, unsigned& evicted){
+  const uint64_t now=GetTickCount64();
+  std::vector<ID3D12PipelineState*> del;
+  evicted=0;
+  {
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    for(auto& kv:g_lazy_map){
+      LazyPso* r=kv.second;
+      if(!r)continue;
+      if(r->state.load(std::memory_order_acquire)!=2)continue;
+      if(!r->real.load(std::memory_order_acquire))continue;
+      const uint64_t lb=r->last_bind_ms.load(std::memory_order_relaxed);
+      if(lb && now>lb && now-lb<=(uint64_t)ttl_s*1000ull)continue;
+      ++evicted;
+      r->state.store(0,std::memory_order_release);
+      void* old=r->real.exchange(nullptr,std::memory_order_acq_rel);
+      if(old)del.push_back(static_cast<ID3D12PipelineState*>(old));
+      const size_t h=(reinterpret_cast<uintptr_t>(kv.first)>>4)%4096;
+      if(g_lazy_fast_raw[h].load(std::memory_order_acquire)==kv.first||
+         g_lazy_fast_rec[h].load(std::memory_order_acquire)==r){
+        g_lazy_fast_raw[h].store(nullptr,std::memory_order_release);
+        g_lazy_fast_real[h].store(nullptr,std::memory_order_release);
+        g_lazy_fast_rec[h].store(nullptr,std::memory_order_release);
+      }
+    }
+  }
+  for(auto* p:del)p->Release();
+  return (unsigned)del.size();
 }
 // .545: placeholder host de un PSO stub que no crea objeto nativo en
 // D3D12Core/UMD hasta el primer bind (lazy_pso_bind -> lazy_compile_pso con
@@ -683,7 +1117,9 @@ struct Pipeline final:Child<Pipeline,ID3D12PipelineState,ID3D12PipelineState> {
   Pipeline(ID3D12Device* d,ID3D12PipelineState* p):Child(d,p){
     valid_=IndexRecipe::read(p,recipeId,key_);
     ++gpu.wrapped_pso;
+    g_pso_live.fetch_add(1,std::memory_order_relaxed);
   }
+  ~Pipeline(){g_pso_live.fetch_sub(1,std::memory_order_relaxed);}
   bool supports(REFIID id){return id==__uuidof(ID3D12Pageable);}
   HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** out) override {
     if(!out)return E_POINTER;
@@ -977,7 +1413,7 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     minimum.record(raw_,true,[&]{raw_->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);});
   }
   void STDMETHODCALLTYPE CopyBufferRegion(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 NumBytes) override {note("CopyBufferRegion");
-    raw_->CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
+    raw_->CopyBufferRegion(res_unwrap(pDstBuffer), DstOffset, res_unwrap(pSrcBuffer), SrcOffset, NumBytes);
     check_raw_error("CopyBufferRegion");
   }
   void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *pSrcBox) override {note("CopyTextureRegion");
@@ -1045,17 +1481,22 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
                     (pDst && pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) ? pDst->SubresourceIndex : 0u,
                     has_src && pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ? static_cast<uint64_t>(pSrc->PlacedFootprint.Offset) : 0ull,id);
     if(::trt_one_s::skip_ctr){static std::atomic<int> once_ctr{}; if(once_ctr.fetch_add(1)==0)trt_core_log("one-local: skip_ctr active"); return;}
-    raw_->CopyTextureRegion(pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
+    D3D12_TEXTURE_COPY_LOCATION dst_fix{}, src_fix{};
+    const D3D12_TEXTURE_COPY_LOCATION* pd=pDst;
+    const D3D12_TEXTURE_COPY_LOCATION* ps=pSrc;
+    if(pDst){dst_fix=*pDst;dst_fix.pResource=res_unwrap(pDst->pResource);pd=&dst_fix;}
+    if(pSrc){src_fix=*pSrc;src_fix.pResource=res_unwrap(pSrc->pResource);ps=&src_fix;}
+    raw_->CopyTextureRegion(pd, DstX, DstY, DstZ, ps, pSrcBox);
     check_raw_error("CopyTextureRegion");
   }
   void STDMETHODCALLTYPE CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) override {note("CopyResource");
-    return raw_->CopyResource(pDstResource, pSrcResource);
+    return raw_->CopyResource(res_unwrap(pDstResource), res_unwrap(pSrcResource));
   }
   void STDMETHODCALLTYPE CopyTiles(ID3D12Resource *pTiledResource, const D3D12_TILED_RESOURCE_COORDINATE *pTileRegionStartCoordinate, const D3D12_TILE_REGION_SIZE *pTileRegionSize, ID3D12Resource *pBuffer, UINT64 BufferStartOffsetInBytes, D3D12_TILE_COPY_FLAGS Flags) override {note("CopyTiles");
-    return raw_->CopyTiles(pTiledResource, pTileRegionStartCoordinate, pTileRegionSize, pBuffer, BufferStartOffsetInBytes, Flags);
+    return raw_->CopyTiles(res_unwrap(pTiledResource), pTileRegionStartCoordinate, pTileRegionSize, res_unwrap(pBuffer), BufferStartOffsetInBytes, Flags);
   }
   void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource, DXGI_FORMAT Format) override {note("ResolveSubresource");
-    return raw_->ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+    return raw_->ResolveSubresource(res_unwrap(pDstResource), DstSubresource, res_unwrap(pSrcResource), SrcSubresource, Format);
   }
   void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY PrimitiveTopology) override {note("IASetPrimitiveTopology");
     raw_->IASetPrimitiveTopology(PrimitiveTopology);
@@ -1096,6 +1537,29 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     check_raw_error("SetPipelineState");
   }
   void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override {note("ResourceBarrier");
+    // .560: los recursos committed de virtual_committed son wrappers
+    // (CommResource); D3D12 necesita el nativo, y el chequeo de alias lee
+    // bytes del objeto nativo ([res+0x1b0]). Traducir siempre.
+    D3D12_RESOURCE_BARRIER stack_bar[16];
+    std::vector<D3D12_RESOURCE_BARRIER> heap_bar;
+    const D3D12_RESOURCE_BARRIER* pb=pBarriers;
+    if(NumBarriers&&pBarriers){
+      D3D12_RESOURCE_BARRIER* dst=stack_bar;
+      if(NumBarriers>16){heap_bar.resize(NumBarriers);dst=heap_bar.data();}
+      for(UINT i=0;i<NumBarriers;++i){
+        D3D12_RESOURCE_BARRIER b=pBarriers[i];
+        if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+          b.Transition.pResource=res_unwrap(b.Transition.pResource);
+        else if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_UAV)
+          b.UAV.pResource=res_unwrap(b.UAV.pResource);
+        else if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){
+          b.Aliasing.pResourceBefore=res_unwrap(b.Aliasing.pResourceBefore);
+          b.Aliasing.pResourceAfter=res_unwrap(b.Aliasing.pResourceAfter);
+        }
+        dst[i]=b;
+      }
+      pb=dst;
+    }
     // .399: con defer_place=1 los placed resources del juego se respaldan como
     // committed (CreateCommittedResource en OneSHeap::virtual_committed). El
     // validador de ALIASING de D3D12Core (0x240d50) rechaza con E_INVALIDARG
@@ -1108,24 +1572,24 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
           reinterpret_cast<const volatile unsigned char*>(r)+0x1b0):0u;
     };
     bool drop_alias=false;
-    for(UINT i=0;i<NumBarriers&&pBarriers;++i){
-      if(pBarriers[i].Type!=D3D12_RESOURCE_BARRIER_TYPE_ALIASING)continue;
-      if(rkind(pBarriers[i].Aliasing.pResourceBefore)==1u||rkind(pBarriers[i].Aliasing.pResourceAfter)==1u){drop_alias=true;break;}
+    for(UINT i=0;i<NumBarriers&&pb;++i){
+      if(pb[i].Type!=D3D12_RESOURCE_BARRIER_TYPE_ALIASING)continue;
+      if(rkind(pb[i].Aliasing.pResourceBefore)==1u||rkind(pb[i].Aliasing.pResourceAfter)==1u){drop_alias=true;break;}
     }
     { unsigned long long b0=0,c0=0,d0=0;
-      if(NumBarriers&&pBarriers){
-        b0=(unsigned)pBarriers[0].Type|((unsigned)pBarriers[0].Flags<<8);
-        if(pBarriers[0].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){
-          c0=(unsigned)pBarriers[0].Transition.StateBefore|((unsigned long long)(unsigned)pBarriers[0].Transition.StateAfter<<32);
-          d0=(uintptr_t)pBarriers[0].Transition.pResource;
-        } else if(pBarriers[0].Type==D3D12_RESOURCE_BARRIER_TYPE_UAV){
-          d0=(uintptr_t)pBarriers[0].UAV.pResource;
-        } else { d0=(uintptr_t)pBarriers[0].Aliasing.pResourceBefore; c0=(uintptr_t)pBarriers[0].Aliasing.pResourceAfter; }
+      if(NumBarriers&&pb){
+        b0=(unsigned)pb[0].Type|((unsigned)pb[0].Flags<<8);
+        if(pb[0].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){
+          c0=(unsigned)pb[0].Transition.StateBefore|((unsigned long long)(unsigned)pb[0].Transition.StateAfter<<32);
+          d0=(uintptr_t)pb[0].Transition.pResource;
+        } else if(pb[0].Type==D3D12_RESOURCE_BARRIER_TYPE_UAV){
+          d0=(uintptr_t)pb[0].UAV.pResource;
+        } else { d0=(uintptr_t)pb[0].Aliasing.pResourceBefore; c0=(uintptr_t)pb[0].Aliasing.pResourceAfter; }
       }
       argeq(3,NumBarriers,b0,c0,d0); }
     const long pre=raw_?core_f(0x1a0):0;
     if(!drop_alias){
-      raw_->ResourceBarrier(NumBarriers, pBarriers);
+      raw_->ResourceBarrier(NumBarriers, pb);
     } else {
       static std::atomic<unsigned> alias_log{0};
       D3D12_RESOURCE_BARRIER stack_buf[64];
@@ -1133,8 +1597,8 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
       D3D12_RESOURCE_BARRIER* dst=stack_buf;
       if(NumBarriers>64){heap_buf.resize(NumBarriers);dst=heap_buf.data();}
       UINT kept=0;
-      for(UINT i=0;i<NumBarriers&&pBarriers;++i){
-        const auto& br=pBarriers[i];
+      for(UINT i=0;i<NumBarriers&&pb;++i){
+        const auto& br=pb[i];
         if(br.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
            (rkind(br.Aliasing.pResourceBefore)==1u||rkind(br.Aliasing.pResourceAfter)==1u))continue;
         dst[kept++]=br;
@@ -1153,7 +1617,7 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
         char b[900]; int o=snprintf(b,sizeof(b),"one-local: RB-ERR list=%u n=%u node=%x ls=%d",
           id,NumBarriers,(unsigned)core_f(0x12c),(int)core_f(0x128));
         for(UINT k=0;k<NumBarriers&&k<6&&o<(int)sizeof(b)-220;++k){
-          const auto& br=pBarriers[k];
+          const auto& br=pb[k];
           if(br.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){
             auto* r=br.Transition.pResource;
             unsigned f0=0,f1=0,f2=0;
@@ -1253,12 +1717,12 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
   }
   void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource *pResource, const UINT Values[ 4 ], UINT NumRects, const D3D12_RECT *pRects) override {note("ClearUnorderedAccessViewUint");
     argeq(7,(unsigned long long)ViewGPUHandleInCurrentHeap.ptr,(unsigned long long)ViewCPUHandle.ptr,(unsigned long long)(uintptr_t)pResource,(unsigned long long)NumRects);
-    raw_->ClearUnorderedAccessViewUint(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    raw_->ClearUnorderedAccessViewUint(ViewGPUHandleInCurrentHeap, ViewCPUHandle, res_unwrap(pResource), Values, NumRects, pRects);
     check_raw_error("ClearUnorderedAccessViewUint");
   }
   void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource *pResource, const FLOAT Values[ 4 ], UINT NumRects, const D3D12_RECT *pRects) override {note("ClearUnorderedAccessViewFloat");
     argeq(8,(unsigned long long)ViewGPUHandleInCurrentHeap.ptr,(unsigned long long)ViewCPUHandle.ptr,(unsigned long long)(uintptr_t)pResource,(unsigned long long)NumRects);
-    raw_->ClearUnorderedAccessViewFloat(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    raw_->ClearUnorderedAccessViewFloat(ViewGPUHandleInCurrentHeap, ViewCPUHandle, res_unwrap(pResource), Values, NumRects, pRects);
     check_raw_error("ClearUnorderedAccessViewFloat");
   }
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) override {note("DiscardResource");
@@ -1266,7 +1730,7 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
       (unsigned long long)pRegion->FirstSubresource|((unsigned long long)pRegion->NumSubresources<<32),
       (unsigned long long)pRegion->NumRects);
     else argeq(9,(unsigned long long)(uintptr_t)pResource,0,0,0);
-    raw_->DiscardResource(pResource, pRegion);
+    raw_->DiscardResource(res_unwrap(pResource), pRegion);
     check_raw_error("DiscardResource");
   }
   // D3D12Core guarda el primer error en la lista y Close() lo devuelve; aun
@@ -1290,11 +1754,11 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
   }
   void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, ID3D12Resource *pDestinationBuffer, UINT64 AlignedDestinationBufferOffset) override {note("ResolveQueryData");
     if(!query_allowed("ResolveQueryData",2,pQueryHeap,Type,StartIndex,NumQueries))return;
-    raw_->ResolveQueryData(pQueryHeap, Type, StartIndex, NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset);
+    raw_->ResolveQueryData(pQueryHeap, Type, StartIndex, NumQueries, res_unwrap(pDestinationBuffer), AlignedDestinationBufferOffset);
     check_raw_error("ResolveQueryData");
   }
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Operation) override {note("SetPredication");
-    return raw_->SetPredication(pBuffer, AlignedBufferOffset, Operation);
+    return raw_->SetPredication(res_unwrap(pBuffer), AlignedBufferOffset, Operation);
   }
   void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *pData, UINT Size) override {note("SetMarker");
     return raw_->SetMarker(Metadata, pData, Size);
@@ -1309,17 +1773,23 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
     pso_ring_record(8,cur_a,cur_b,MaxCommandCount,id);
     if(::trt_one_s::skip_indirect){static std::atomic<int> once_ind{}; if(once_ind.fetch_add(1)==0)trt_core_log("one-local: skip_indirect active"); return;}
     if(minimum.high && !MaxCommandCount)return;
-    minimum.record(raw_,!minimum.high||pureDispatch(pCommandSignature),[&]{raw_->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);});
+    auto* argb=res_unwrap(pArgumentBuffer);
+    auto* cntb=res_unwrap(pCountBuffer);
+    minimum.record(raw_,!minimum.high||pureDispatch(pCommandSignature),[&]{raw_->ExecuteIndirect(pCommandSignature, MaxCommandCount, argb, ArgumentBufferOffset, cntb, CountBufferOffset);});
   }
   void STDMETHODCALLTYPE AtomicCopyBufferUINT(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies, ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override {note("AtomicCopyBufferUINT");
     auto* p=extension<ID3D12GraphicsCommandList1,0>();
     if(!p) return;
-    return p->AtomicCopyBufferUINT(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, Dependencies, ppDependentResources, pDependentSubresourceRanges);
+    std::vector<ID3D12Resource*> dep;
+    if(Dependencies&&ppDependentResources){dep.resize(Dependencies);for(UINT i=0;i<Dependencies;++i)dep[i]=res_unwrap(ppDependentResources[i]);}
+    return p->AtomicCopyBufferUINT(res_unwrap(pDstBuffer), DstOffset, res_unwrap(pSrcBuffer), SrcOffset, Dependencies, dep.empty()?ppDependentResources:dep.data(), pDependentSubresourceRanges);
   }
   void STDMETHODCALLTYPE AtomicCopyBufferUINT64(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies, ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override {note("AtomicCopyBufferUINT64");
     auto* p=extension<ID3D12GraphicsCommandList1,0>();
     if(!p) return;
-    return p->AtomicCopyBufferUINT64(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, Dependencies, ppDependentResources, pDependentSubresourceRanges);
+    std::vector<ID3D12Resource*> dep;
+    if(Dependencies&&ppDependentResources){dep.resize(Dependencies);for(UINT i=0;i<Dependencies;++i)dep[i]=res_unwrap(ppDependentResources[i]);}
+    return p->AtomicCopyBufferUINT64(res_unwrap(pDstBuffer), DstOffset, res_unwrap(pSrcBuffer), SrcOffset, Dependencies, dep.empty()?ppDependentResources:dep.data(), pDependentSubresourceRanges);
   }
   void STDMETHODCALLTYPE OMSetDepthBounds(FLOAT Min, FLOAT Max) override {note("OMSetDepthBounds");
     auto* p=extension<ID3D12GraphicsCommandList1,0>();
@@ -1334,7 +1804,7 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
   void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource, UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode) override {note("ResolveSubresourceRegion");
     auto* p=extension<ID3D12GraphicsCommandList1,0>();
     if(!p) return;
-    return p->ResolveSubresourceRegion(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode);
+    return p->ResolveSubresourceRegion(res_unwrap(pDstResource), DstSubresource, DstX, DstY, res_unwrap(pSrcResource), SrcSubresource, pSrcRect, Format, ResolveMode);
   }
   void STDMETHODCALLTYPE SetViewInstanceMask(UINT Mask) override {note("SetViewInstanceMask");
     auto* p=extension<ID3D12GraphicsCommandList1,0>();
@@ -1405,7 +1875,7 @@ struct List final:Child<List,ID3D12GraphicsCommandList10,ID3D12GraphicsCommandLi
   void STDMETHODCALLTYPE RSSetShadingRateImage(ID3D12Resource *shadingRateImage) override {note("RSSetShadingRateImage");
     auto* p=extension<ID3D12GraphicsCommandList5,4>();
     if(!p) return;
-    return p->RSSetShadingRateImage(shadingRateImage);
+    return p->RSSetShadingRateImage(res_unwrap(shadingRateImage));
   }
   void STDMETHODCALLTYPE DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override {note("DispatchMesh");
     pso_ring_record(10,cur_a,cur_b,((uint64_t)ThreadGroupCountX<<32)|(ThreadGroupCountY&0xffff),id);
@@ -1487,10 +1957,10 @@ struct Queue final:Child<Queue,ID3D12CommandQueue,ID3D12CommandQueue> {
     if(::trt_one_s::submit_trace)::trt_one_s::submit_trace_signal(raw_,ids.c_str());
   }
   void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource *pResource, UINT NumResourceRegions, const D3D12_TILED_RESOURCE_COORDINATE *pResourceRegionStartCoordinates, const D3D12_TILE_REGION_SIZE *pResourceRegionSizes, ID3D12Heap *pHeap, UINT NumRanges, const D3D12_TILE_RANGE_FLAGS *pRangeFlags, const UINT *pHeapRangeStartOffsets, const UINT *pRangeTileCounts, D3D12_TILE_MAPPING_FLAGS Flags) override {
-    return raw_->UpdateTileMappings(pResource, NumResourceRegions, pResourceRegionStartCoordinates, pResourceRegionSizes, pHeap, NumRanges, pRangeFlags, pHeapRangeStartOffsets, pRangeTileCounts, Flags);
+    return raw_->UpdateTileMappings(res_unwrap(pResource), NumResourceRegions, pResourceRegionStartCoordinates, pResourceRegionSizes, pHeap, NumRanges, pRangeFlags, pHeapRangeStartOffsets, pRangeTileCounts, Flags);
   }
   void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource *pDstResource, const D3D12_TILED_RESOURCE_COORDINATE *pDstRegionStartCoordinate, ID3D12Resource *pSrcResource, const D3D12_TILED_RESOURCE_COORDINATE *pSrcRegionStartCoordinate, const D3D12_TILE_REGION_SIZE *pRegionSize, D3D12_TILE_MAPPING_FLAGS Flags) override {
-    return raw_->CopyTileMappings(pDstResource, pDstRegionStartCoordinate, pSrcResource, pSrcRegionStartCoordinate, pRegionSize, Flags);
+    return raw_->CopyTileMappings(res_unwrap(pDstResource), pDstRegionStartCoordinate, res_unwrap(pSrcResource), pSrcRegionStartCoordinate, pRegionSize, Flags);
   }
   void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *pData, UINT Size) override {
     return raw_->SetMarker(Metadata, pData, Size);

@@ -36,6 +36,24 @@ inline std::string memmap_text() {
       },
       &big, 16ull << 20);
   std::vector<R> top;
+  // .560 H1-1: el "resto chico" (~340-650 MiB) son regiones <4 MiB sin
+  // atribuir. Desglose por clase de tamano (64K/256K/1M/4M) x tipo
+  // (private/mapped/image) x proteccion, sobre TODAS las regiones committed
+  // <4 MiB (incluye vistas mapeadas escribibles, que tambien cuentan).
+  struct Small {
+    unsigned long long bytes = 0;
+    unsigned count = 0;
+    unsigned long long cage_bytes = 0;  // .562: dentro del cage guest 0x9000000000+512G
+    unsigned cage_count = 0;
+  };
+  auto in_guest_cage = [](uintptr_t a) {
+    return a >= 0x9000000000ull && a < 0x11000000000ull;
+  };
+  static constexpr int kSmallCls = 4, kSmallTy = 3, kSmallProt = 24;
+  Small small[kSmallCls][kSmallTy][kSmallProt]{};
+  DWORD small_prot[kSmallCls][kSmallTy][kSmallProt]{};
+  unsigned char small_nprot[kSmallCls][kSmallTy]{};
+  unsigned long long small_ty_bytes[kSmallTy]{};
   uintptr_t p = 0x10000;
   for (unsigned n = 0; n < 400000; ++n) {
     MEMORY_BASIC_INFORMATION mbi{};
@@ -43,6 +61,26 @@ inline std::string memmap_text() {
     const size_t sz = mbi.RegionSize;
     if (!sz) break;
     if (mbi.State & MEM_COMMIT) {
+      if (sz < (4u << 20)) {
+        const int cls = sz < (64u << 10) ? 0 : sz < (256u << 10) ? 1 : sz < (1u << 20) ? 2 : 3;
+        const int ty = (mbi.Type & MEM_IMAGE) ? 2 : (mbi.Type & MEM_MAPPED) ? 1 : 0;
+        small_ty_bytes[ty] += sz;
+        const DWORD pr = mbi.Protect;
+        unsigned k = 0;
+        while (k < small_nprot[cls][ty] && small_prot[cls][ty][k] != pr) ++k;
+        if (k == small_nprot[cls][ty] && k < kSmallProt) {
+          small_prot[cls][ty][k] = pr;
+          small_nprot[cls][ty] = static_cast<unsigned char>(k + 1);
+        }
+        if (k < kSmallProt) {
+          small[cls][ty][k].bytes += sz;
+          small[cls][ty][k].count++;
+          if (in_guest_cage(p)) {
+            small[cls][ty][k].cage_bytes += sz;
+            small[cls][ty][k].cage_count++;
+          }
+        }
+      }
       if (mbi.Type & MEM_IMAGE) image += sz;
       else if (mbi.Type & MEM_MAPPED) mapped += sz;
       else {
@@ -99,6 +137,38 @@ inline std::string memmap_text() {
              static_cast<unsigned long>(r.type), static_cast<unsigned long>(r.prot));
     out += line;
     ++printed;
+  }
+  // .560 H1-1: desglose de regiones committed <4 MiB.
+  static const char* kClsName[kSmallCls] = {"lt64K", "64-256K", "256K-1M", "1-4M"};
+  static const char* kTyName[kSmallTy] = {"private", "mapped", "image"};
+  snprintf(line, sizeof(line), "small_lt4m: private_mb=%llu mapped_mb=%llu image_mb=%llu\n",
+           small_ty_bytes[0] >> 20, small_ty_bytes[1] >> 20, small_ty_bytes[2] >> 20);
+  out += line;
+  struct SmallRow {
+    unsigned long long bytes;
+    unsigned count;
+    unsigned long long cage_bytes;
+    unsigned cage_count;
+    DWORD prot;
+    const char* cls;
+    const char* ty;
+  };
+  std::vector<SmallRow> srows;
+  for (int c = 0; c < kSmallCls; ++c)
+    for (int t = 0; t < kSmallTy; ++t)
+      for (unsigned k = 0; k < small_nprot[c][t]; ++k)
+        if (small[c][t][k].count)
+          srows.push_back({small[c][t][k].bytes, small[c][t][k].count,
+                           small[c][t][k].cage_bytes, small[c][t][k].cage_count,
+                           small_prot[c][t][k], kClsName[c], kTyName[t]});
+  std::sort(srows.begin(), srows.end(),
+            [](const SmallRow& a, const SmallRow& b) { return a.bytes > b.bytes; });
+  for (const auto& r : srows) {
+    snprintf(line, sizeof(line),
+             "  small %-8s %-8s prot=%lx kb=%llu n=%u cage_kb=%llu cage_n=%u\n", r.cls,
+             r.ty, static_cast<unsigned long>(r.prot), r.bytes >> 10, r.count,
+             r.cage_bytes >> 10, r.cage_count);
+    out += line;
   }
   return out;
 }

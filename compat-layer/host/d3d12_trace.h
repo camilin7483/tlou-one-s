@@ -778,6 +778,25 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
       return static_cast<OneSDiagnosticDevice*>(ctx)->lazy_compile_pso(rec);
     };
     trt_one_s::objects::g_lazy_ctx=this;
+    // .560 H2/H3: envuelve los recursos committed de virtual_committed (defer_place)
+    // en CommResource: histograma de vivos (H3) + swap de backing (H2).
+    trt_one_s::g_comm_wrap_hook=[](void* owner_dev,void* nat_dev,ID3D12Resource* raw,
+        const D3D12_RESOURCE_DESC& desc,unsigned long long alloc,unsigned long long logical,
+        bool default_heap,void* slab,unsigned long long slab_off,unsigned long long slab_len,
+        const GUID& iid,void** out)->HRESULT{
+      if(!raw||!out)return E_FAIL;
+      try{
+        auto* w=new(std::nothrow) trt_one_s::objects::CommResource(owner_dev,
+            static_cast<ID3D12Device9*>(nat_dev),raw,desc,alloc,logical,default_heap,
+            slab,slab_off,slab_len);
+        if(!w)return E_OUTOFMEMORY;
+        HRESULT hr=w->QueryInterface(iid,out);
+        if(SUCCEEDED(hr)){w->Release();return S_OK;}
+        // Si el QI falla no se libera el wrapper: su Core conserva el raw vivo
+        // para el fallback del caller (ruta anomala, iid no-resource).
+        return E_FAIL;
+      }catch(...){return E_OUTOFMEMORY;}
+    };
     if(translate_){
       {
         char smm[176];
@@ -1762,10 +1781,11 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
   void STDMETHODCALLTYPE CreateShaderResourceView(ID3D12Resource *pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
     Check observe(this,Metric::srv);
     if(translate_)++trt_one_s::gpu.srv_count;
-    const bool big=portable_ && pResource && pDesc && pDesc->ViewDimension==D3D12_SRV_DIMENSION_BUFFER &&
-                   pResource->GetDesc().Width==OneSHeap::dedicated_bytes;
+    auto* res=trt_one_s::objects::res_unwrap(pResource);
+    const bool big=portable_ && res && pDesc && pDesc->ViewDimension==D3D12_SRV_DIMENSION_BUFFER &&
+                   res->GetDesc().Width==OneSHeap::dedicated_bytes;
     if(big)trt_one_s::gpu.upload_stage=5;
-    native_->CreateShaderResourceView(pResource,pDesc,DestDescriptor);
+    native_->CreateShaderResourceView(res,pDesc,DestDescriptor);
     if(big){
       ++trt_one_s::gpu.upload_views;
       trt_one_s::gpu.upload_stage=6;
@@ -1775,13 +1795,13 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
   }
   void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *pResource, ID3D12Resource *pCounterResource, const D3D12_UNORDERED_ACCESS_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
     Check observe(this,Metric::uav);
-    return native_->CreateUnorderedAccessView(pResource,pCounterResource,pDesc,DestDescriptor);
+    return native_->CreateUnorderedAccessView(trt_one_s::objects::res_unwrap(pResource),trt_one_s::objects::res_unwrap(pCounterResource),pDesc,DestDescriptor);
   }
   void STDMETHODCALLTYPE CreateRenderTargetView(ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
-    return native_->CreateRenderTargetView(pResource,pDesc,DestDescriptor);
+    return native_->CreateRenderTargetView(trt_one_s::objects::res_unwrap(pResource),pDesc,DestDescriptor);
   }
   void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource *pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
-    return native_->CreateDepthStencilView(pResource,pDesc,DestDescriptor);
+    return native_->CreateDepthStencilView(trt_one_s::objects::res_unwrap(pResource),pDesc,DestDescriptor);
   }
   void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
     return native_->CreateSampler(pDesc,DestDescriptor);
@@ -1841,7 +1861,7 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
              pDesc->Dimension==D3D12_RESOURCE_DIMENSION_BUFFER)) {
         D3D12_RESOURCE_STATES state=InitialState;
         if(translate_)fix_buffer(proxy->heap_properties().Type,pDesc,state);
-        const HRESULT vh=proxy->virtual_committed(native_,HeapOffset,pDesc,state,
+        const HRESULT vh=proxy->virtual_committed(native_,this,HeapOffset,pDesc,state,
             pOptimizedClearValue,riid,ppvResource);
         if(vh==S_OK) {
           auto& gpu=trt_one_s::gpu;
@@ -1991,7 +2011,7 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
     return hr;
   }
   void STDMETHODCALLTYPE GetResourceTiling(ID3D12Resource *pTiledResource, UINT *pNumTilesForEntireResource, D3D12_PACKED_MIP_INFO *pPackedMipDesc, D3D12_TILE_SHAPE *pStandardTileShapeForNonPackedMips, UINT *pNumSubresourceTilings, UINT FirstSubresourceTilingToGet, D3D12_SUBRESOURCE_TILING *pSubresourceTilingsForNonPackedMips) override {
-    return native_->GetResourceTiling(pTiledResource,pNumTilesForEntireResource,pPackedMipDesc,pStandardTileShapeForNonPackedMips,pNumSubresourceTilings,FirstSubresourceTilingToGet,pSubresourceTilingsForNonPackedMips);
+    return native_->GetResourceTiling(trt_one_s::objects::res_unwrap(pTiledResource),pNumTilesForEntireResource,pPackedMipDesc,pStandardTileShapeForNonPackedMips,pNumSubresourceTilings,FirstSubresourceTilingToGet,pSubresourceTilingsForNonPackedMips);
   }
   LUID STDMETHODCALLTYPE GetAdapterLuid() override {
     return native_->GetAdapterLuid();
@@ -2417,7 +2437,7 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
              pDesc->Dimension==D3D12_RESOURCE_DIMENSION_BUFFER)) {
         D3D12_RESOURCE_STATES state=InitialState;
         if(translate_)fix_buffer(proxy->heap_properties().Type,pDesc,state);
-        const HRESULT vh=proxy->virtual_committed(native_,HeapOffset,pDesc,state,
+        const HRESULT vh=proxy->virtual_committed(native_,this,HeapOffset,pDesc,state,
             pOptimizedClearValue,riid,ppvResource);
         if(vh==S_OK) {
           auto& gpu=trt_one_s::gpu;
@@ -2465,7 +2485,7 @@ class OneSDiagnosticDevice final : public ID3D12Device9 {
     return hr;
   }
   void STDMETHODCALLTYPE CreateSamplerFeedbackUnorderedAccessView(ID3D12Resource *pTargetedResource, ID3D12Resource *pFeedbackResource, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
-    return native_->CreateSamplerFeedbackUnorderedAccessView(pTargetedResource,pFeedbackResource,DestDescriptor);
+    return native_->CreateSamplerFeedbackUnorderedAccessView(trt_one_s::objects::res_unwrap(pTargetedResource),trt_one_s::objects::res_unwrap(pFeedbackResource),DestDescriptor);
   }
   void STDMETHODCALLTYPE GetCopyableFootprints1(const D3D12_RESOURCE_DESC1 *pResourceDesc, UINT FirstSubresource, UINT NumSubresources, UINT64 BaseOffset, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, UINT *pNumRows, UINT64 *pRowSizeInBytes, UINT64 *pTotalBytes) override {
     return native_->GetCopyableFootprints1(pResourceDesc,FirstSubresource,NumSubresources,BaseOffset,pLayouts,pNumRows,pRowSizeInBytes,pTotalBytes);
