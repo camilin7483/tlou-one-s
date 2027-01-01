@@ -1,6 +1,6 @@
-# Why the prologue does not start (builds .530 → .570)
+# Why the prologue does not start (builds .530 → .581)
 
-Build .555 reached the main menu with the native rendered background and loaded the prologue for ~13 minutes before dying at the 5,120 MiB UWP commit ceiling. Builds .556–.569 audited where that memory went and cut the gap until the load runs for 30+ minutes in the spinner and dies in the next resource wave, ~50–100 MiB short. Build .570 (shared dummy + slab reclaim) was installed on 31 December at 23:28; its results were still in progress when this page was written. The character never appears on screen. This page collects the measurements: where the memory goes, what the engine does when CONTINUE is pressed, and every lever that was tried.
+Build .555 reached the main menu with the native rendered background and loaded the prologue for ~13 minutes before dying at the 5,120 MiB UWP commit ceiling. Builds .556–.570 audited where that memory went and cut the gap until the load ran 30+ minutes in the spinner and died in the next resource wave, ~50–100 MiB short. **Build .573 (H7 zswap) broke that wall**: a user-space pagefile over the guest CPU arenas freed 638 MiB net in one sweep, dropped `guest_commit` from 1,930 to 646 MiB, kept `priv` at a peak of 4,859 MiB and carried the load past the wave where .570 died at t≈96 s, alive at t=400 s with zero faults. The character still never appears on screen: the sweep took 586 s and presents stalled later without a fault. Builds .574–.581 optimize the sweep (64 KiB blocks, dedicated thread, bigger pool) and are still in progress. This page collects the measurements: where the memory goes, what the engine does when CONTINUE is pressed, and every lever that was tried.
 
 ## Short answer
 
@@ -10,6 +10,8 @@ Build .555 reached the main menu with the native rendered background and loaded 
 - `.564` H3 (`defer_place=3`: 4 KiB alignment for small committed resources + 4 MiB `CommSlab` slabs) cut the rounding waste 385 → 68 MiB, freeing 412 MiB `priv` at the menu and 275 MiB at end of load. `pool8` (`patch 2c495b8 0000002000000000`, 512 MiB / 8 chunks) removes the `Buffer` assert.
 - With the combo (`defer_place=3` + `pool8` + `rs0125low` + rolling GPU drops) the load survives ~30 min (up to t≈1,813 s) in the spinner. It dies in the resource wave after the PSO phase: 2× 8192² BC4 fmt 80 (42 MiB each) plus ~300–400 resources raise `dcm` 724→1,071 and `priv` 4,974→5,110 in 5–6 s (`HALT CreatePlacedResource 0x8007000e`). The engine is greedy: every MiB freed is consumed and it returns to the same ceiling.
 - GPU drops reclaim accounting (1,326–1,497 resources / 658–694 MiB over a run) but in the wave window they do not lower `priv`: slab space stays until the slab empties and large committed resources are retained/reused by the driver. `.569`'s watchdog auto-drop never reached its target, and an aggressive 500 ms age caused device removed `0x887a0001` by dropping resources still in use. About 50–100 MiB short at the wave instant and ~100–300 MiB to finish the wave.
+- **H7 zswap (`.571`–`.573`) is the lever that broke the 5,120 MiB ceiling**: a pagefile inside the process for the guest CPU arenas (READONLY pages + VEH; zero pages decommitted, cold pages miniz-compressed into a pool and decommitted; restore on demand). Census: ~92–95 % cold, ~19 % all-zero, ratio ~35 % → ~45 % of the materialized arenas recoverable (~600–680 MiB). Active `c573b` sweep 1 freed **638 MiB net** (155 zero + 719→232 compressed), `guest_commit` 1,930 → 646 MiB, `priv` peak **4,859**; the load passes the wave where .570 died at t≈96 s and stays alive at t=400 s with `faults=0` and 1,731 restores.
+- **What is left now**: make the sweep fast (it took 586 s, ~2.6 ms/page, and the 256 MiB pool filled with 35k `nopool` pages) and see whether the load reaches the scene — after t≈154 `pso_live` stays at 6,655 and presents stall around t≈240–400 with no fault. Builds .574–.581 are optimizing the sweep (64 KiB blocks, dedicated thread, pool 1024) and are still in progress; the scene is still not reached.
 - The frontend (`Menu2::RootGame` and `preload-list-main-menu`) is still never unloaded by the engine, and `SpawnPlayerAtContinue` has never been observed.
 
 ## Where the memory goes
@@ -65,22 +67,25 @@ Instrumented with log-only cave hooks in .555 (`TaskManagerMainMenu::EndTask` RV
 | H3 `defer_place=3` + `CommSlab` + 4 KiB small align (`.563`–`.564`) | rounding waste 385→68 MiB (12%), placements 762→545, `priv` menu −412 MiB (3,155→2,743), end load −275 MiB (4,521→4,246); driver grants 7,851 / denies 1,316 | works, keep |
 | `pool8`: `patch 2c495b8 0000002000000000` (512 MiB / 8 chunks) | removes the guest `Buffer` assert (`vertex-stream.cpp:106`); load survives t≈78→490 s then dies at commit ceiling; other row values (±) break boot | works, keep |
 | GPU drop in CONTINUE (H2, `.565`–`.568`) | safe, saves ~180–185 MiB `host_other`; in the menu it removes the device; with H3 only ~430–770 MiB are candidates and slabs are not; rolling `mark_ms=0` drops release 1,326–1,497 res / 658–694 MiB per run but `priv` does not drop in the wave window | not enough |
+| H7 `zswap` user-space pagefile (`.571`–`.573`, `zswap=2`) | census ~92–95 % cold, ~19 % zero → ~45 % of arenas recoverable (~600–680 MiB); active `c573b` sweep 1 frees 638 MiB net (155 zero + 719→232 compressed), `guest_commit` 1,930→646 MiB, `priv` peak 4,859; load passes the `.570` wave and lives to t=400 s, `faults=0`, 1,731 restores; sweep takes 586 s and the 256 MiB pool fills (`nopool` 35k) | works, keep (optimize sweep) |
 | `drop_gpu_auto_*` watchdog (`.569`, 4800/4400/500/500) | 35 passes / 782 res / 390 MiB never reached the 4400 target; aggressive 500 ms age caused device removed `0x887a0001` (dropped resources still in use); dropping large committed resources does not lower `priv` in the wave window | not enough |
 
 ## What would make the prologue load
 
-1. Close the last **~50–100 MiB** at the wave instant (~100–300 MiB to finish the wave; the original plan estimated 540–800 MiB for the whole prologue): reclaim the slab space and committed resources that drops already release in accounting so `priv` actually falls during the 10–20 s wave. `.570` (shared dummy + slab reclaim) targets this; its results were still in progress. Beyond that: a real hard limit on texture/render-target streaming or unloading the `Menu2::RootGame` frontend and `preload-list-main-menu` packages at CONTINUE (requires engine-side work; no safe API exists).
-2. The guest-side `LOADING_HEAP`/`APP_CPU_LP`/`CPU_MEM` arenas and chunks outside arenas remain live working set; `dcm` grows to 1,100–1,336 MiB and `def` sits at 284 MiB.
-3. Nothing in the shader path blocks the load: the warm `scache` compresses the PSO phase from ~27 min to ~13 s, and lazy PSOs removed pipeline creation as the boot bottleneck.
+The commit wall is no longer the blocker at the 5,120 MiB mark — H7 zswap frees 638 MiB net and keeps the process alive with `priv` ≤ 4,859 MiB. What remains:
+
+1. **Make the sweep fast and finish the job.** The `.573` sweep took 586 s (miniz on 4 KiB pages, ~2.6 ms/page) and only completed 1 of 24 scheduled sweeps; the 256 MiB pool filled after 719 MiB of input. Builds .574–.581 move to 64 KiB blocks, a dedicated worker thread and a 1,024 MiB pool (fast sweep measured at ~40–50 s for 1,199 MiB in evidence). Wait for a report before claiming results.
+2. **Reach the scene.** Even with memory healthy, `.573` never advanced past the spinner: `pso_live` stayed at 6,655 after t≈154 and presents froze around t≈240–400 without any guest fault. Whether that is the known presents flake or a zswap interaction is still open.
+3. Beyond that: a real hard limit on texture/render-target streaming or unloading the `Menu2::RootGame` frontend and `preload-list-main-menu` packages at CONTINUE (requires engine-side work; no safe API exists) is no longer on the critical path.
 
 ## State of the console at .570
 
-- Package `Cam.TiramisuSaveTest_0.2.54.570_x64__zr4gwe8bkbg0y` installed 31 December 2026 ~23:28 local. MSIX snapshot sha256 `2e245a7101f00adbf5613dd1a1a12e72c1e3e0f2b71d212d330d93c2d6d32356` (156,251,983 B).
-- `sm51.cfg` `md5 e4646253235d0d9db3becc57af6850de`: `defer_place=3`, `patch 2c495b8 0000002000000000` (512 MiB / 8 chunks), ram2 + ring128, `lazy_pso=1`, `scache_x=64`, native DXIL, no P1.
-- `screeninfo.cfg` `md5 50065ee544b76f446cd397379395ff97`: `RenderScale=0.125` with shadows/refraction/LOD 0 (`rs0125low`).
-- `settings.ini` with `deferred_vmem_threshold_mb=16`.
+- Package `Cam.TiramisuSaveTest_0.2.54.581_x64__zr4gwe8bkbg0y` built 1 January 2027 (MSIX snapshot sha256 `3743361c2235cd3fe573893312266fe326e9a370a22d5634fbc108d3c540ac45`, 156,274,817 B); deploy581 was running at snapshot time.
+- Release `sm51.cfg` (recommended zswap combo): `defer_place=3`, `patch 2c495b8 0000002000000000` (`pool8`, 512 MiB / 8 chunks), ram2 + ring128, `lazy_pso=1`, `scache_x=64`, native DXIL, `zswap=2` fast codec (`zswap_level=1`, `zswap_codec=2`, `zswap_pool_mb=1024`, `zswap_high_mb=3900`, `zswap_sweep_s=12`, `zswap_window_ms=4000`).
+- `screeninfo.cfg` `rs0125low`: `RenderScale=0.125` with shadows/refraction/LOD 0.
 - `D:\DevelopmentFiles\scache2` holds the 1 GiB-capable store.
-- `.570` (shared dummy + slab reclaim) was installed but has no result report yet; the last measured runs are `.568` (combo) and `.569` (drop gates + watchdog auto-drop).
+- Measured zswap results are from `.573` (`c573b`, `plan-zswap.md`): 638 MiB net freed, `priv` peak 4,859, alive at t=400 s, no scene. `.574`–`.581` evidence shows the fast sweep at ~40–50 s for 1,199 MiB and intermittent `Single Frame Upload` / a `.579` corruption assert; those are in progress and not attributed.
+- Console incident: reinstalling the same package version via WDP uninstalls and wipes LocalState (profile + save); the profile was rebuilt with New Game and `CONTINUE/Prologue` returned. Always ship a new build version.
 
 ## See also
 
