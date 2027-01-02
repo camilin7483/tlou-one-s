@@ -57,6 +57,9 @@ inline unsigned zswap_window_ms = 5000; // ventana de frialdad
 inline unsigned zswap_stride = 16;    // modo 1: 1 de cada N bloques de 64K
 inline unsigned zswap_level = 1;      // miniz level
 inline unsigned zswap_codec = 1;      // 1 = miniz, 2 = lz4 block
+inline unsigned long long zswap_skip_base = 0; // .582: arena base a excluir (0=todas)
+inline unsigned zswap_cool_sweeps = 3; // .582: cooldown sweeps tras restore (0=off)
+inline unsigned zswap_suspend = 0;     // .584: suspender otros hilos en restore (1=on)
 
 unsigned long long priv_mib();  // swapchain.cpp
 
@@ -86,7 +89,7 @@ struct ZsArena {
   std::unique_ptr<std::atomic<uint8_t>[]> cool;   // .581: cooldown sweeps tras restore
 };
 
-struct ZsSlot { uint64_t key; uint32_t pack; uint32_t len; };  // key: VA de bloque (0 vacio, 1 tomb); len = bytes reales
+struct ZsSlot { uint64_t key; uint32_t pack; uint32_t len; uint32_t crc; uint32_t pad; };  // .582 crc del bloque original
 struct ZsChunk { unsigned char* p; size_t cap; size_t used; };
 struct ZsSpan { uint32_t chunk; uint32_t off; uint32_t len; };
 
@@ -121,6 +124,8 @@ struct ZsCtx {
   uint64_t faults_armed = 0, faults_zero = 0, faults_comp = 0, faults_fail = 0;
   uint64_t faults_other = 0, faults_race = 0, restore_lost = 0, restores = 0, decommits = 0;
   uint64_t mat_armed = 0;   // .579: paginas armadas pasadas a RW por prepare_data_range
+  uint64_t corrupt = 0;     // .582: CRC mismatch al restaurar un bloque
+  uint64_t susp_ok = 0, susp_fail = 0;  // .583: NtSuspendProcess/ResumeProcess
   std::atomic<uint32_t> owner_tid{0};   // tid dentro de la seccion con mu tomado
   std::atomic<uint32_t> dbg_self{0};    // self-faults logueados
 };
@@ -262,6 +267,15 @@ inline int zs_comp_blk(const uint8_t* src, uint8_t* dst, int cap) {
   return 0;
 }
 
+inline uint32_t zs_cksum(const uint8_t* p, size_t n) {
+  uint64_t h = 0x9E3779B97F4A7C15ULL;
+  for (size_t i = 0; i < n; i += 8) {
+    uint64_t v; memcpy(&v, p + i, 8);
+    h ^= v; h *= 0x100000001b3ULL; h ^= h >> 29;
+  }
+  return (uint32_t)(h ^ (h >> 32));
+}
+
 // ---------------------------------------------------------------------------
 // tabla fija de blobs (VA bloque -> (chunk,off,len real)); sin malloc
 // ---------------------------------------------------------------------------
@@ -280,19 +294,19 @@ inline ZsSlot* zs_tab_find(uint64_t key) {
   }
   return nullptr;
 }
-inline bool zs_tab_put(uint64_t key, uint32_t pack, uint32_t len) {
+inline bool zs_tab_put(uint64_t key, uint32_t pack, uint32_t len, uint32_t crc = 0) {
   if (!g_zswap.tab || !g_zswap.tab_cap) return false;
   if ((g_zswap.tab_used + g_zswap.tab_tomb + 1) * 10 > g_zswap.tab_cap * 7) return false;
   size_t i = (size_t)zs_hash(key) & (g_zswap.tab_cap - 1);
   size_t tomb = (size_t)-1;
   for (size_t n = 0; n < g_zswap.tab_cap; ++n) {
     ZsSlot& s = g_zswap.tab[i];
-    if (s.key == key) { s.pack = pack; s.len = len; return true; }
+    if (s.key == key) { s.pack = pack; s.len = len; s.crc = crc; return true; }
     if (s.key == 1 && tomb == (size_t)-1) tomb = i;
     if (s.key == 0) {
       size_t at = (tomb != (size_t)-1) ? tomb : i;
       if (tomb != (size_t)-1) g_zswap.tab_tomb--;
-      g_zswap.tab[at] = ZsSlot{key, pack, len};
+      g_zswap.tab[at] = ZsSlot{key, pack, len, crc, 0};
       g_zswap.tab_used++;
       return true;
     }
@@ -300,7 +314,7 @@ inline bool zs_tab_put(uint64_t key, uint32_t pack, uint32_t len) {
   }
   if (tomb != (size_t)-1) {
     g_zswap.tab_tomb--;
-    g_zswap.tab[tomb] = ZsSlot{key, pack, len};
+    g_zswap.tab[tomb] = ZsSlot{key, pack, len, crc, 0};
     g_zswap.tab_used++;
     return true;
   }
@@ -367,6 +381,45 @@ inline void zs_pool_free_locked(uint32_t pack, uint32_t len) {
   g_zswap.free_spans.push_back(ZsSpan{pack >> 22, pack & 0x3fffffu, len});
 }
 
+// .584: suspend/resume de los DEMAS hilos via ntdll!NtGetNextThread (no
+// NtSuspendProcess self, que colgo el proceso en .583). Opcional por cfg.
+typedef LONG (NTAPI *ZsNtNextThreadFn)(HANDLE, HANDLE, ULONG, ULONG, ULONG, PHANDLE);
+inline ZsNtNextThreadFn zs_nt_next_thread() {
+  static const ZsNtNextThreadFn f = []() -> ZsNtNextThreadFn {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) return nullptr;
+    return (ZsNtNextThreadFn)(void*)GetProcAddress(nt, "NtGetNextThread");
+  }();
+  return f;
+}
+inline int zs_suspend_others(HANDLE* out, int max) {
+  ZsNtNextThreadFn fn = zs_nt_next_thread();
+  if (!fn) return -1;
+  if (!zswap_suspend) return -2;
+  HANDLE cur = GetCurrentProcess();
+  const DWORD self = GetCurrentThreadId();
+  int n = 0;
+  HANDLE th = nullptr;
+  bool th_stored = false;
+  for (;;) {
+    HANDLE nxt = nullptr;
+    LONG st = fn(cur, th, 0x0002u /*THREAD_SUSPEND_RESUME*/ | 0x0800u /*QUERY_LIMITED*/,
+                 0, 0, &nxt);
+    if (th && !th_stored) CloseHandle(th);
+    if (st != 0 || !nxt) { th = nullptr; break; }
+    th = nxt;
+    th_stored = false;
+    if (GetThreadId(th) == self) continue;
+    if (n >= max) break;
+    if (SuspendThread(th) != (DWORD)-1) { out[n++] = th; th_stored = true; }
+  }
+  if (th && !th_stored) CloseHandle(th);
+  return n;
+}
+inline void zs_resume_others(HANDLE* in, int n) {
+  for (int i = 0; i < n; ++i) { ResumeThread(in[i]); CloseHandle(in[i]); }
+}
+
 // ---------------------------------------------------------------------------
 // restore (bajo mutex): bloque comprimido entero o pagina zero
 // ---------------------------------------------------------------------------
@@ -395,11 +448,25 @@ inline bool zs_restore_locked(ZsArena* a, uint32_t pi) {
         mz_ulong out = kZsBlock;
         decoded = (mz_uncompress(tmp, &out, src, len) == MZ_OK && out == kZsBlock);
       }
+      if (decoded) {
+        const uint32_t got = zs_cksum(tmp, kZsBlock);
+        if (got != sl->crc) {
+          g_zswap.corrupt++;
+          if (g_zswap.corrupt <= 8)
+            zs_logf("one-local: ZSWAP CORRUPT blk=%p len=%u crc=%08x want=%08x",
+                    (void*)blk, len, got, sl->crc);
+        }
+      }
     }
     if (!decoded) {
       memset(tmp, 0, kZsBlock);
       g_zswap.restore_lost++;
     }
+    // .584: suspender los DEMAS hilos (opcional cfg zswap_suspend=1) durante
+    // commit+copy del bloque para que nadie lea ceros ni pierda writes.
+    HANDLE sh[256];
+    const int sn = zs_suspend_others(sh, 256);
+    if (sn >= 0) g_zswap.susp_ok++; else if (sn == -1) g_zswap.susp_fail++;
     uint32_t done = 0;
     for (; done < kZsPgPerBlk; ++done) {
       unsigned char* pg = blk + (size_t)done * kZsPage;
@@ -410,8 +477,10 @@ inline bool zs_restore_locked(ZsArena* a, uint32_t pi) {
     if (done < kZsPgPerBlk) {
       for (uint32_t k = 0; k < done; ++k)
         VirtualFree(blk + (size_t)k * kZsPage, kZsPage, MEM_DECOMMIT);
+      if (sn > 0) zs_resume_others(sh, sn);
       return false;
     }
+    if (sn > 0) zs_resume_others(sh, sn);
     if (sl) {
       const uint32_t rl = zs_round64(len);
       zs_pool_free_locked(pack, rl);
@@ -421,7 +490,7 @@ inline bool zs_restore_locked(ZsArena* a, uint32_t pi) {
     }
     for (uint32_t k = 0; k < kZsPgPerBlk; ++k) {
       a->st[pb + k].store(0, std::memory_order_relaxed);
-      a->cool[pb + k].store(3, std::memory_order_relaxed);
+      a->cool[pb + k].store((uint8_t)(zswap_cool_sweeps > 255 ? 255 : zswap_cool_sweeps), std::memory_order_relaxed);
     }
     g_zswap.restores++;
     return true;
@@ -430,7 +499,7 @@ inline bool zs_restore_locked(ZsArena* a, uint32_t pi) {
   void* r = VirtualAllocFromApp(page, kZsPage, MEM_COMMIT, PAGE_READWRITE);
   if (!r) return false;
   a->st[pi].store(0, std::memory_order_relaxed);
-  a->cool[pi].store(3, std::memory_order_relaxed);
+  a->cool[pi].store((uint8_t)(zswap_cool_sweeps > 255 ? 255 : zswap_cool_sweeps), std::memory_order_relaxed);
   g_zswap.restores++;
   return true;
 }
@@ -664,7 +733,10 @@ inline void zs_arm(bool active) {
                        unsigned long long es, unsigned long long el) {
     static_cast<std::vector<ZsExt>*>(ctx)->push_back(ZsExt{ab, ar, es, el});
   }, &exts);
-  for (const auto& e : exts) zs_find_or_add(e.ab, e.ar);
+  for (const auto& e : exts) {
+    if (zswap_skip_base && e.ab == zswap_skip_base) continue;
+    zs_find_or_add(e.ab, e.ar);
+  }
   const int n = Z.arena_n.load(std::memory_order_acquire);
   for (int i = 0; i < n; ++i) Z.st[i] = ZsCtx::AStat{};
   uint64_t mat = 0, armed = 0;
@@ -873,6 +945,7 @@ inline void zs_process_block(int ai, uint32_t pi, uint32_t w, uint64_t mask) {
       Z.st[ai].skipped += kZsPgPerBlk;
     } else {
       memcpy(Z.io, blk, kZsBlock);
+      const uint32_t blkcrc = zs_cksum(Z.io, kZsBlock);
       bool zero = true;
       for (uint32_t k = 0; k < kZsBlock; k += 8) {
         uint64_t v; memcpy(&v, Z.io + k, 8);
@@ -919,7 +992,7 @@ inline void zs_process_block(int ai, uint32_t pi, uint32_t w, uint64_t mask) {
             }
             uint32_t pack = 0, outl = 0;
             const bool alloc_ok = Z.tab && zs_pool_alloc_locked((uint32_t)clen, pack, outl);
-            if (alloc_ok && zs_tab_put((uint64_t)(uintptr_t)blk, pack, (uint32_t)clen)) {
+            if (alloc_ok && zs_tab_put((uint64_t)(uintptr_t)blk, pack, (uint32_t)clen, blkcrc)) {
               memcpy(Z.chunks[pack >> 22].p + (pack & 0x3fffffu), Z.co, clen);
               if (VirtualFree(blk, kZsBlock, MEM_DECOMMIT)) {
                 for (uint32_t k = 0; k < kZsPgPerBlk; ++k)
@@ -1034,7 +1107,7 @@ inline void zs_finish() {
   if (!Z.active && zsin) est = (nz >> 20) - (uint64_t)((double)(nz >> 20) * (double)zsout / (double)zsin);
   const uint64_t now = GetTickCount64();
   const uint64_t priv_now = priv_mib();
-  zs_logf("one-local: ZSWAP TOTAL seq=%u mode=%u priv=%llu->%llu mat=%lluM armed=%lluM hot=%lluM cold=%lluM cold_zero=%lluM cold_nz=%lluM zero_freed=%lluM comp_pg=%llu comp_in=%lluM comp_out=%lluM est_free=%lluM pool_live=%lluM pool_alloc=%lluM/%uM blobs=%zu faults_armed=%llu rst_zero=%llu rst_comp=%llu lost=%llu fail=%llu other=%llu race=%llu mat_armed=%llu ms=%llu codec=%u level=%u",
+  zs_logf("one-local: ZSWAP TOTAL seq=%u mode=%u priv=%llu->%llu mat=%lluM armed=%lluM hot=%lluM cold=%lluM cold_zero=%lluM cold_nz=%lluM zero_freed=%lluM comp_pg=%llu comp_in=%lluM comp_out=%lluM est_free=%lluM pool_live=%lluM pool_alloc=%lluM/%uM blobs=%zu faults_armed=%llu rst_zero=%llu rst_comp=%llu lost=%llu fail=%llu other=%llu race=%llu mat_armed=%llu corrupt=%llu susp_ok=%llu susp_fail=%llu ms=%llu codec=%u level=%u",
           Z.arms, Z.active ? 2u : 1u, (unsigned long long)Z.arm_priv, (unsigned long long)priv_now,
           (unsigned long long)(mat >> 20), (unsigned long long)(armed >> 20),
           (unsigned long long)(hot >> 20), (unsigned long long)(cold >> 20),
@@ -1047,6 +1120,8 @@ inline void zs_finish() {
           (unsigned long long)Z.faults_comp, (unsigned long long)Z.restore_lost,
           (unsigned long long)Z.faults_fail, (unsigned long long)Z.faults_other,
           (unsigned long long)Z.faults_race, (unsigned long long)Z.mat_armed,
+          (unsigned long long)Z.corrupt,
+          (unsigned long long)Z.susp_ok, (unsigned long long)Z.susp_fail,
           (unsigned long long)(now - Z.proc_t0), zswap_codec, zswap_level);
 }
 
